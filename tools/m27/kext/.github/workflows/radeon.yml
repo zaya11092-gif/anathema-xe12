@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: MIT
+name: AnathemaRadeon host tests
+
+# Everything of AnathemaRadeon/tests that runs on Linux, only when the driver or a shared file it includes changes.
+# The other sources it compiles against (drm-kmod, freebsd-src, AMD's firmware) are fetched at pinned commits and
+# hashes, cached, checked on every run and never committed.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - AnathemaRadeon/**
+      - AnathemaFB/AnaScanout.h
+      - shared/anx_off.h
+      - shared/fw_check.c
+      - shared/fw_file.h
+      - shared/intel_desk.h
+      - shared/radeon_desk.h
+      - .github/workflows/radeon.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: radeon-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: AnathemaRadeon host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reject invalid replay selectors before running fixtures
+        working-directory: AnathemaRadeon
+        run: |
+          expect_usage() {
+            local result rc=0
+            result=$(bash tests/run_scanout.sh "$@" </dev/null 2>&1) || rc=$?
+            [[ $rc == 2 && $result == 'usage: tests/run_scanout.sh [--610m-stdin | --xtx-stdin]' ]] ||
+              { echo "unexpected replay result ($rc): $result" >&2; exit 1; }
+          }
+          expect_usage --610-stdin
+          expect_usage ''
+          expect_usage --610m-stdin --610m-stdin
+          expect_usage --xtx-stdin --610m-stdin
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/radeon-src
+          key: radeon-src-${{ hashFiles('AnathemaRadeon/tests/fetch_sources.sh') }}
+      - name: LLVM and libdrm headers
+        run: |
+          if [ ! -x /usr/lib/llvm-18/bin/llvm-objcopy ] || ! pkg-config --exists libdrm; then
+            sudo apt-get update
+            sudo apt-get install -y clang-18 llvm-18 libdrm-dev pkg-config
+          fi
+          echo /usr/lib/llvm-18/bin >>"$GITHUB_PATH"
+      - name: Radeon probe, firmware, scanout and submission models
+        working-directory: AnathemaRadeon
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          bash probe/host-tests/run.sh
+          bash probe/host-tests/run_xtx_fw_intake.sh
+          bash tests/run_xtx_fw_files.sh
+          bash tests/run_scanout.sh
+          SANITIZE=1 bash tests/run_xtx_sdma.sh
+          sh user/vktest/test_xtx.sh
+          # These suites arrive in independent driver PRs.
+          if [[ -f tests/run_xtx_service.sh ]]; then
+            SANITIZE=1 bash tests/run_xtx_service.sh
+          fi
+          if [[ -f tests/test_xtx_c8_pins.py ]]; then
+            python3 -IB tests/test_xtx_c8_pins.py
+          fi
+          python3 -IB tests/test_shipped_firmware.py
+      - name: XTX boot and BAR32 fixtures
+        working-directory: AnathemaRadeon
+        run: |
+          perl tests/xtx_boot.pl --test
+          for test in tests/bar32/test_*.py; do
+            python3 -IB "$test"
+          done
+      - name: Sources
+        run: AnathemaRadeon/tests/fetch_sources.sh "$RUNNER_TEMP/radeon-src"
+      - name: Tests
+        run: AnathemaRadeon/tests/run.sh "$RUNNER_TEMP/radeon-src" "$RUNNER_TEMP/radeon-out"

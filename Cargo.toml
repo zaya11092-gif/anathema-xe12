@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/anathema-core",
+    "crates/anathema-driver",
+    "crates/anathema-bootlog",
+    "crates/anathema-firmware",
+    "crates/anathema-flash",
+    "crates/anathema-icondraw",
+    "crates/anathema-iconservice",
+    "crates/anathema-kc",
+    "crates/anathema-media",
+    "crates/anathema-migrate",
+    "crates/anathema-mediapack",
+    "crates/anathema-rootapply",
+    "crates/anathema-setup",
+    "crates/anathema-test",
+    "crates/anathema-translate",
+    "crates/anathema-fat",
+    "crates/anathema-update",
+    "crates/anathema-xboot",
+]
+# the UEFI loader only builds for x86_64-unknown-uefi; plain `cargo test` / `cargo build` use
+# the host crates. build the loader with `-p anathema-xboot --target x86_64-unknown-uefi`.
+default-members = [
+    "crates/anathema-flash",
+    "crates/anathema-kc",
+    "crates/anathema-media",
+    "crates/anathema-migrate",
+    "crates/anathema-mediapack",
+    "crates/anathema-setup",
+    "crates/anathema-translate",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+# The rest is built for size; the LZBITMAP encoder in here is the bulk of the CPU time of an
+# install on Linux and Windows, and its loops only vectorize at 3.
+[profile.release.package.anathema-media]
+opt-level = 3
+
+# Loops over pixels, which only vectorize at 3.
+[profile.release.package.anathema-icondraw]
+opt-level = 3
+
+# Hashing the stick is one core of work for minutes on a PC without SHA instructions.
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.dev]
+panic = "abort"

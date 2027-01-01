@@ -1,0 +1,40 @@
+#!/bin/bash
+# mutants_lost_qwx.sh: the same as mutants_lost.sh for the Qualcomm driver; test/host/test_lost_qwx (WHICH=reserve: test_reserve_qwx) must notice every time.
+# From run.sh: OBJS (the C objects), INC (the forwarding headers)
+cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
+mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
+B=src/qwx/QwxBackend.cpp; bad=0; n=0
+try() {         # WHAT, the text, what it becomes
+	grep -qF -- "$2" $B || { echo "mutants_lost_qwx: '$2' is not in $B"; bad=1; return; }
+	F=$2 T=$3 perl -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0 && !$d++' $B > "$t/$B"
+	n=$((n + 1))
+	clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/qwx" "$t/test/host/test_${WHICH:-lost}_qwx.cpp" $OBJS -o "$t/m" ||
+	    { echo "does not build: $1"; bad=1; return; }
+	ASAN_OPTIONS=detect_leaks=0 judge "$1" "$t/out" 300 "$t/m" || bad=1
+}
+try 'a frame that stays is not thrown away' '(txDrained(2000) || txEmpty())' 'txDrained(2000)'
+try 'a second is all a new key gets' 'txDrained(2000)' 'txDrained(1000)'
+try 'leaving with frames in the card' '!txDrained(1000) && !txEmpty()' 'false'
+try 'leaving with a lost report starts it anew' '!txDrained(1000) && !txEmpty()' '!txDrained(1000)'
+try 'nothing is thrown away' 'int r = qwx_card_tx_flush(card);' 'int r = 0;'
+try 'taken back though the empty frame was not reported' 'sent && all == old &&' 'sent &&'
+try 'what the watchdog took back is forgotten' 'return !doubt;' 'return true;'
+try 'the empty frame is sent once' 'i < 3; i++' 'i < 1; i++'
+WHICH=reserve
+try 'the memory goes with the kext' 'leaveReserve(true);' ';'
+try 'not left again when the card has gone' 'leaveReserve(!loose || pci->isInactive());' 'leaveReserve(false);'
+try 'left though a card may write to it' 'leaveReserve(!loose || pci->isInactive());' ';'
+try 'a card that is gone counts as one that may write' ' || pci->isInactive()' ''
+try 'anything under that name is taken' 'OSSafeReleaseNULL(o);' ';'
+try 'a late card'"'"'s pieces go with the kext' 'p->setProperty(kPiecesKey, a);' ';'
+try 'pieces of any size are left' 'd->size > 65536 && sum' 'sum'
+try 'no end to what is left' 'sum + d->size <= 32u << 20' 'true'
+try 'the pieces are left although a card may write to them' '	if (!loose)' '	if (true)'
+try 'the pieces stay under their name' 'p->removeProperty(kPiecesKey);' ';'
+try 'the last piece used is not the first' 'for (unsigned i = a ? a->getCount() : 0; i-- > 0;) {' 'for (unsigned i = 0; a && i < a->getCount(); i++) {'
+try 'the pieces of the last load are not looked for' 'if (uint32_t n = leftPieces())' 'if (uint32_t n = 0)'
+try 'a piece is given out whatever its place' ' && !((*pp)->pa & (align - 1))' ''
+[ $bad = 0 ] && echo "mutants_lost_qwx: $n of $n caught"
+exit $bad

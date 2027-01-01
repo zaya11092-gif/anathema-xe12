@@ -1,0 +1,22 @@
+/target
+# python caches
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# disk images and Apple downloads (never commit these)
+*.img
+*.qcow2
+*.iso
+*.dmg
+*.ipsw
+*.kc
+
+# secrets, editors, logs
+.env
+.idea/
+.vscode/
+*.swp
+*.log

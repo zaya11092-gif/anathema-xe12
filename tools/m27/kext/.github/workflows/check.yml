@@ -1,0 +1,26 @@
+name: Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    name: Driver folders
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: The check itself
+        run: python3 -m unittest discover -s tools -v
+      - name: Every driver
+        run: python3 tools/check.py
+      - name: USB map controller binding
+        run: bash AnathemaUSBMap/tests/probe.sh
+      - name: The list
+        run: python3 tools/make_list.py --check
+      - name: USB4 power and loader port reports
+        run: perl AnathemaUSBMap/tests/usb4_power_test.pl

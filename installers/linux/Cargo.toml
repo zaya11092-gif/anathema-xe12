@@ -1,0 +1,27 @@
+[package]
+name = "anathema-installer-linux"
+version = "0.1.5"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Anathema USB Installer for Linux: GTK4, runs the anathema-flash program to put the online installer on a USB drive"
+
+# not part of the root workspace: it needs the GTK4 development packages, which plain `cargo test --workspace` must not
+[workspace]
+
+[[bin]]
+name = "anathema-installer"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
+pangocairo = "0.20"
+async-channel = "2"
+serde_json = "1"
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true

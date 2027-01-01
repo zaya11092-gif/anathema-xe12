@@ -1,0 +1,18 @@
+//! The platform-neutral parts of anathema-setup: the FAT32 writer and the files that go on the
+//! stick's EFI partition. The anathema-esp dev tool and anathema-core use them.
+
+pub mod fat32;
+pub mod gpt;
+pub mod kernel_files;
+pub mod stick;
+
+/// The stubs anathema-xboot installs into the kernel. All three are our own code, not Apple's,
+/// built by tools/xcp/mkxcp.sh. This one holds the commpage map stubs (tools/xcp/commpage_stub.c).
+pub const XCP: &[u8] = include_bytes!("../assets/xcp.bin");
+
+/// The commpage enter and fixed locator hooks (tools/xcp/commpage_enter.c), which map the commpage
+/// into every user task.
+pub const XCP2: &[u8] = include_bytes!("../assets/xcp2.bin");
+
+/// Starts tmpfs and the fs compression kexts right before launchd (tools/xcp/loadkexts.c).
+pub const XCP3: &[u8] = include_bytes!("../assets/xcp3.bin");

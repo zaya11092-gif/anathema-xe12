@@ -1,0 +1,10 @@
+[package]
+name = "mkstick"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anathema-setup = { path = "C:/Users/user/Downloads/anathema-installer-v0.1.5/anathema-installer-v0.1.5/crates/anathema-setup", default-features = false }
+
+[[bin]]
+name = "mkstick"

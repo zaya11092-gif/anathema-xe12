@@ -1,0 +1,485 @@
+// Intel display engine, Gen12 (Xe-LP), for AnathemaXe: only the chips of shared/xe_chips.h, only with boot-arg anametal
+// and, on a chip it never ran on, anxefb=1
+// (probe_policy.h, fbIsGen12).
+//
+// It adopts what the firmware (GOP) left running, as hw_intel.cpp's first version did, and never reprograms a PLL, the DDI
+// buffers or the transcoder timing. On top of that it
+//   - finds the active pipe / transcoder / port and reads the native timing back
+//   - reads the monitor's EDID over DP AUX, or GMBUS
+//   - offers smaller resolutions, scaled to the native timing by the pipe scaler
+//   - shows the display pipe's surfaces where they are (page flip)
+//   - sets the panel's PWM backlight
+// Kept apart from hw_intel.cpp, whose real mode sets, interrupts and power (idisp) know nothing of this display engine: FBHW.intel
+// stays null here. Register definitions follow Intel's public PRMs. No GPL code.
+#include "hw.h"
+
+namespace {
+
+inline uint32_t transOff(int t) { return (uint32_t)t * 0x1000; }     // Gen12 has no EDP transcoder: the panel is on transcoder A
+inline uint32_t pipeOff(int p) { return (uint32_t)p * 0x1000; }
+
+const uint32_t HTOTAL = 0x60000, HSYNC = 0x60008, VTOTAL = 0x6000C, VSYNC = 0x60014;
+const uint32_t PIPESRC = 0x6001C;       // per pipe
+const uint32_t DDI_FUNC_CTL = 0x60400;  // per transcoder
+const uint32_t TRANSCONF = 0x70008;     // per transcoder
+const uint32_t PLANE_CTL = 0x70180, PLANE_STRIDE = 0x70188, PLANE_POS = 0x7018C, PLANE_SIZE = 0x70190, PLANE_SURF = 0x7019C;
+const uint32_t PS_CTRL = 0x68180, PS_WIN_POS = 0x68170, PS_WIN_SZ = 0x68174;  // +0x800 per pipe
+const uint32_t GFX_FLSH_CNTL = 0x101008;
+
+const uint32_t ENABLE = 1u << 31;
+
+// ---- GMBUS (PCH)
+const uint32_t GMBUS0 = 0xC5100, GMBUS1 = 0xC5104, GMBUS2 = 0xC5108, GMBUS3 = 0xC510C;
+const uint32_t GM1_CLR_INT = 1u << 31, GM1_SW_RDY = 1u << 30, GM1_CYCLE_WAIT = 1u << 25,
+               GM1_CYCLE_INDEX = 2u << 25, GM1_CYCLE_STOP = 4u << 25;
+const uint32_t GM2_HW_RDY = 1u << 11, GM2_NAK = 1u << 10, GM2_ACTIVE = 1u << 9;
+
+bool waitSet(FBHW *h, uint32_t reg, uint32_t mask, uint32_t val, uint32_t us)
+{
+	for (uint32_t t = 0; t <= us; t += 10) {
+		if ((rd32(h, reg) & mask) == val) return true;
+		IODelay(10);
+	}
+	return false;
+}
+
+void gmbusReset(FBHW *h)
+{
+	wr32(h, GMBUS1, GM1_CLR_INT);
+	wr32(h, GMBUS1, 0);
+	wr32(h, GMBUS0, 0);
+}
+
+// read len bytes (a multiple of 4, at most 128) from the EDID eeprom at 0x50 on a GMBUS pin pair
+bool gmbusRead(FBHW *h, uint32_t pin, uint8_t offset, uint8_t *buf, uint32_t len)
+{
+	gmbusReset(h);
+	wr32(h, GMBUS0, pin);              // 100 kHz
+	wr32(h, GMBUS1, GM1_SW_RDY | GM1_CYCLE_INDEX | GM1_CYCLE_WAIT | (len << 16) | ((uint32_t)offset << 8) |
+	                (0x50 << 1) | 1);
+	for (uint32_t n = 0; n < len; n += 4) {
+		uint32_t st = 0;
+		for (int t = 0; t < 5000; t++) {
+			st = rd32(h, GMBUS2);
+			if (st & (GM2_HW_RDY | GM2_NAK)) break;
+			IODelay(10);
+		}
+		if (!(st & GM2_HW_RDY) || (st & GM2_NAK)) { gmbusReset(h); return false; }
+		uint32_t d = rd32(h, GMBUS3);
+		for (int i = 0; i < 4; i++) buf[n + i] = (uint8_t)(d >> (8 * i));
+	}
+	wr32(h, GMBUS1, GM1_SW_RDY | GM1_CYCLE_STOP);
+	waitSet(h, GMBUS2, GM2_ACTIVE, 0, 10000);
+	wr32(h, GMBUS0, 0);
+	return true;
+}
+
+// ---- DP AUX
+uint32_t auxBase(int port) { return 0x64010 + 0x100 * port; }
+
+// one AUX transaction: send tx (3..20 bytes), receive up to rxMax bytes (the first is the reply code).
+// returns the number of bytes received, or -1
+int auxXfer(FBHW *h, int port, const uint8_t *tx, int txLen, uint8_t *rx, int rxMax)
+{
+	uint32_t ctl = auxBase(port), data = ctl + 4;
+	const uint32_t BUSY = 1u << 31, DONE = 1u << 30, TIMEOUT_ERR = 1u << 28, RX_ERR = 1u << 25;
+	if (!waitSet(h, ctl, BUSY, 0, 10000)) return -1;
+	uint32_t common = DONE | TIMEOUT_ERR | RX_ERR | (1u << 26) | ((uint32_t)txLen << 20);
+	common |= (31u << 5) | 31u;                    // 32 sync pulses
+	for (int attempt = 0; attempt < 5; attempt++) {
+		for (int i = 0; i < 20; i += 4) {
+			uint32_t d = 0;
+			for (int j = 0; j < 4; j++)
+				if (i + j < txLen) d |= (uint32_t)tx[i + j] << (24 - 8 * j);
+			wr32(h, data + i, d);
+		}
+		wr32(h, ctl, common | BUSY);
+		waitSet(h, ctl, BUSY, 0, 10000);
+		uint32_t st = rd32(h, ctl);
+		wr32(h, ctl, common);                  // clear done / error bits
+		if (!(st & DONE) || (st & (TIMEOUT_ERR | RX_ERR))) { IODelay(500); continue; }
+		int got = (st >> 20) & 0x1f;
+		if (got > rxMax) got = rxMax;
+		uint32_t d = 0;
+		for (int i = 0; i < got; i++) {
+			if (!(i & 3)) d = rd32(h, data + i);
+			rx[i] = (uint8_t)(d >> (24 - 8 * (i & 3)));
+		}
+		return got;
+	}
+	return -1;
+}
+
+// one I2C-over-AUX message with defer retries. cmd: 0 write / 1 read, | 4 = more to come
+bool auxI2C(FBHW *h, int port, uint8_t cmd, uint8_t *buf, int len)
+{
+	for (int tries = 0; tries < 32; tries++) {
+		uint8_t tx[20] = {(uint8_t)(cmd << 4), 0, 0x50, (uint8_t)(len - 1)};
+		int txLen = 4;
+		if (!(cmd & 1)) { for (int i = 0; i < len; i++) tx[4 + i] = buf[i]; txLen += len; }
+		uint8_t rx[20];
+		int got = auxXfer(h, port, tx, txLen, rx, (cmd & 1) ? len + 1 : 2);
+		if (got < 1) return false;
+		uint8_t reply = rx[0];
+		if ((reply & 0x30) == 0x20 || (reply & 0xC0) == 0x80) { IODelay(500); continue; }   // defer
+		if (reply & 0xF0) return false;                                                     // nack
+		if (cmd & 1) {
+			if (got != len + 1) return false;
+			for (int i = 0; i < len; i++) buf[i] = rx[1 + i];
+		}
+		return true;
+	}
+	return false;
+}
+
+bool auxReadEDIDBlock(FBHW *h, int port, uint8_t offset, uint8_t *buf)
+{
+	uint8_t off = offset;
+	if (!auxI2C(h, port, 0x4, &off, 1)) return false;
+	for (int n = 0; n < 128; n += 16)
+		if (!auxI2C(h, port, n + 16 < 128 ? 0x5 : 0x1, buf + n, 16)) return false;
+	return true;
+}
+
+bool isDP(FBHW *h) { return h->ddiMode == 2 || h->ddiMode == 3; }
+
+bool readEDIDOn(FBHW *h, bool aux, uint32_t chan, uint8_t *e, uint32_t *len)
+{
+	bool ok = aux ? auxReadEDIDBlock(h, (int)chan, 0, e) : gmbusRead(h, chan, 0, e, 128);
+	if (!ok || !edidValid(e)) return false;
+	*len = 128;
+	if (e[126] && (aux ? auxReadEDIDBlock(h, (int)chan, 128, e + 128) : gmbusRead(h, chan, 128, e + 128, 128)))
+		*len = 256;
+	return true;
+}
+
+// DP/eDP: the AUX channel of the active DDI. HDMI/DVI/VGA: the GMBUS pin numbering differs between PCHs, so try
+// them all and prefer the monitor whose preferred timing is the one on screen.
+void readEDID(FBHW *h)
+{
+	h->edidLen = 0;
+	if (isDP(h)) {
+		if (readEDIDOn(h, true, (uint32_t)h->ddi, h->edid, &h->edidLen)) {
+			FB_LOG("EDID %u bytes over AUX %c", h->edidLen, 'A' + h->ddi);
+			return;
+		}
+		FB_LOG("no EDID over AUX %c", 'A' + h->ddi);
+		return;
+	}
+	for (uint32_t pin = 1; pin <= 6; pin++) {
+		uint8_t e[256];
+		uint32_t len = 0;
+		if (!readEDIDOn(h, false, pin, e, &len)) continue;
+		FBMode m[8], pref = {};
+		edidModes(e, len, m, 8, &pref);
+		bool match = pref.hActive == h->native.hActive && pref.vActive == h->native.vActive;
+		FB_LOG("EDID %u bytes on GMBUS pin %u, preferred %ux%u", len, pin, pref.hActive, pref.vActive);
+		if (!h->edidLen || match) {
+			memcpy(h->edid, e, len);
+			h->edidLen = len;
+		}
+		if (match) return;
+	}
+	if (!h->edidLen) FB_LOG("no EDID on any GMBUS pin");
+}
+
+} // namespace
+
+bool gen12Probe(FBHW *h)
+{
+	IOPhysicalAddress pa;
+	if (!fbMapBar(h, kIOPCIConfigBaseAddress0, &h->mmioMap, &h->mmio, &pa, &h->mmioLen) || h->mmioLen < 0x400000) {
+		FB_LOG("gen12: cannot map GTTMMADR");
+		return false;
+	}
+	IODeviceMemory *ap = h->pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+	if (!ap) { FB_LOG("gen12: no aperture BAR"); return false; }
+	h->apertureBase = ap->getPhysicalAddress();
+	h->apertureLen = ap->getLength();
+
+	// the first running transcoder
+	h->pipe = h->trans = -1;
+	for (int t = 0; t < 4; t++) {
+		uint32_t func = rd32(h, DDI_FUNC_CTL + transOff(t));
+		uint32_t conf = rd32(h, TRANSCONF + transOff(t));
+		if (func == 0xffffffff || !(func & ENABLE) || !(conf & ENABLE)) continue;
+		if (!(rd32(h, PLANE_CTL + pipeOff(t)) & ENABLE)) continue;
+		h->pipe = h->trans = t;
+		uint32_t sel = (func >> 27) & 0xf;     // 1 = DDI A, 2 = B, 3 = C, 4.. = the Type-C ports
+		h->ddi = sel ? (int)sel - 1 : 0;
+		h->ddiMode = (int)((func >> 24) & 7);
+		break;
+	}
+	if (h->pipe < 0) { FB_LOG("gen12: the firmware left no pipe running"); return false; }
+
+	uint32_t to = transOff(h->trans), po = pipeOff(h->pipe);
+	uint32_t ht = rd32(h, HTOTAL + to), hs = rd32(h, HSYNC + to);
+	uint32_t vt = rd32(h, VTOTAL + to), vs = rd32(h, VSYNC + to);
+	FBMode m = {};
+	m.hActive = (uint16_t)((ht & 0x1fff) + 1);
+	m.hBlank = (uint16_t)(((ht >> 16) & 0x1fff) + 1 - m.hActive);
+	m.hSyncOff = (uint16_t)((hs & 0x1fff) + 1 - m.hActive);
+	m.hSyncW = (uint16_t)(((hs >> 16) & 0x1fff) - (hs & 0x1fff));
+	m.vActive = (uint16_t)((vt & 0x1fff) + 1);
+	m.vBlank = (uint16_t)(((vt >> 16) & 0x1fff) + 1 - m.vActive);
+	m.vSyncOff = (uint16_t)((vs & 0x1fff) + 1 - m.vActive);
+	m.vSyncW = (uint16_t)(((vs >> 16) & 0x1fff) - (vs & 0x1fff));
+	m.pclkKHz = (uint32_t)((uint64_t)(m.hActive + m.hBlank) * (m.vActive + m.vBlank) * 60 / 1000);  // EDID refines
+	m.preferred = 1;
+
+	uint32_t src = rd32(h, PIPESRC + po);
+	m.srcW = ((src >> 16) & 0x1fff) + 1;
+	m.srcH = (src & 0x1fff) + 1;
+	m.scaled = (m.srcW != m.hActive || m.srcH != m.vActive);
+
+	uint32_t cntl = rd32(h, PLANE_CTL + po);
+	uint32_t surf = rd32(h, PLANE_SURF + po) & ~0xfffu;
+	uint32_t fmt = (cntl >> 24) & 0xf;
+	if (fmt != 4 || ((cntl >> 10) & 7)) {    // XRGB8888, linear
+		FB_LOG("gen12: firmware plane is not linear 32 bpp (ctl 0x%x)", cntl);
+		return false;
+	}
+	h->stride = (rd32(h, PLANE_STRIDE + po) & 0x3ff) * 64;
+	h->surfOffset = surf;
+	if (h->stride < m.srcW * 4 || h->surfOffset + (uint64_t)h->stride * m.srcH > h->apertureLen) {
+		FB_LOG("gen12: firmware surface outside the aperture (off 0x%llx stride %u)", h->surfOffset, h->stride);
+		return false;
+	}
+	// only the firmware's own allocation is known to be mapped in the GGTT
+	h->surfMax = (uint64_t)h->stride * m.srcH;
+	h->native = m;
+	FB_LOG("gen12: %04x, pipe %c transcoder %d ddi %c mode %d, timing %ux%u (total %ux%u), source %ux%u, "
+	       "surface 0x%llx stride %u", h->deviceID, 'A' + h->pipe,
+	       h->trans, 'A' + h->ddi, h->ddiMode, m.hActive, m.vActive, m.hActive + m.hBlank, m.vActive + m.vBlank,
+	       m.srcW, m.srcH, h->surfOffset, h->stride);
+	return true;
+}
+
+bool gen12Start(FBHW *h)
+{
+	readEDID(h);
+	FBMode pref = {};
+	if (h->edidLen) {
+		FBMode em[8];
+		uint32_t n = edidModes(h->edid, h->edidLen, em, 8, &pref);
+		// take the pixel clock and sync polarity of the EDID timing that matches what is on screen
+		for (uint32_t i = 0; i < n; i++) {
+			if (em[i].hActive != h->native.hActive || em[i].vActive != h->native.vActive) continue;
+			if (em[i].hActive + em[i].hBlank != h->native.hActive + h->native.hBlank) continue;
+			h->native.pclkKHz = em[i].pclkKHz;
+			h->native.hSyncPos = em[i].hSyncPos;
+			h->native.vSyncPos = em[i].vSyncPos;
+			break;
+		}
+	}
+	h->modeCount = 0;
+	h->modes[h->modeCount++] = h->native;          // mode 1: exactly what the firmware set
+	if (h->flags & kANFBScaled)
+		addStdModes(h, h->native, true, h->native.srcW, h->native.srcH, h->surfMax);
+	h->curMode = 0;
+
+	// no hardware cursor: its data buffer would have to be allocated first
+	FB_LOG("gen12: %u modes", h->modeCount);
+	return true;
+}
+
+// Only the source size, the plane and the scaler change; the link keeps running at the native timing.
+bool gen12SetMode(FBHW *h, uint32_t idx)
+{
+	const FBMode &m = h->modes[idx];
+	uint32_t po = pipeOff(h->pipe), pf = (uint32_t)h->pipe * 0x800;
+	uint32_t stride = idx == 0 ? h->modes[0].srcW * 4 : m.srcW * 4;
+	stride = (stride + 63) & ~63u;
+	if ((uint64_t)stride * m.srcH > h->surfMax) return false;
+	bool scale = m.srcW != m.hActive || m.srcH != m.vActive;
+
+	gen12FlipRestore(h);                             // else a program's picture would stay on, with the new stride
+	fbClearSurface(h, (uint64_t)stride * m.srcH);
+	wr32(h, PIPESRC + po, ((m.srcW - 1) << 16) | (m.srcH - 1));
+	wr32(h, PLANE_STRIDE + po, stride / 64);
+	wr32(h, PLANE_POS + po, 0);
+	wr32(h, PLANE_SIZE + po, ((m.srcH - 1) << 16) | (m.srcW - 1));
+	wr32(h, PS_CTRL + pf, scale ? ENABLE : 0);                                       // scaler 1, pipe bound
+	wr32(h, PS_WIN_POS + pf, 0);
+	wr32(h, PS_WIN_SZ + pf, scale ? ((uint32_t)m.hActive << 16) | m.vActive : 0);    // arms the scaler
+	wr32(h, PLANE_SURF + po, rd32(h, PLANE_SURF + po));
+	h->stride = stride;
+	h->curMode = idx;
+	return true;
+}
+
+// ---- page flip: the display engine reads the display pipe's surfaces where they are, so no frame is copied ------------
+namespace {
+const uint32_t PLANE_SURFLIVE = 0x701AC;
+const uint64_t kFlipGGTT = 0x40000000;          // far above the firmware surface, the aperture and AnathemaXe's window
+const int kFlipSlots = 8;
+const uint32_t kFlipSlotPages = 4096, kFlipGuard = 8;
+struct FlipSlot { IOMemoryDescriptor *md; OSObject *surface; IOMemoryMap *map; uint64_t off, bytes, pa0, used; uint32_t pages; };
+FlipSlot gFlip[kFlipSlots];
+uint64_t gFlipEmptyPTE, gFlipClock, gFlipSeqNo, gFlipDeadline;
+uint32_t gFlipAddr, gFwSurf, gFwStride;
+bool gFlipEmptyKnown, gFlipped;
+
+void flipPTE(FBHW *h, uint32_t page, uint64_t pte)
+{
+	uint32_t off = (uint32_t)(h->mmioLen / 2) + (uint32_t)((kFlipGGTT >> 12) + page) * 8;
+	wr32(h, off, (uint32_t)pte);
+	wr32(h, off + 4, (uint32_t)(pte >> 32));
+}
+
+void flipDrop(FBHW *h, int n)
+{
+	FlipSlot &s = gFlip[n];
+	if (!s.md) return;
+	for (uint32_t i = 0; i < s.pages + kFlipGuard; i++) flipPTE(h, n * kFlipSlotPages + i, gFlipEmptyPTE);
+	wr32(h, GFX_FLSH_CNTL, 1);
+	OSSafeReleaseNULL(s.map);
+	s.md->complete();
+	s.md->release();
+	if (s.surface) s.surface->release();
+	bzero(&s, sizeof s);
+}
+}
+
+IOReturn gen12Flip(FBHW *h, IOMemoryDescriptor *md, OSObject *surface, uint64_t off, uint32_t w, uint32_t rows,
+                   uint32_t stride, uint64_t *seq)
+{
+	uint32_t anflip = 1;
+	PE_parse_boot_argn("anflip", &anflip, sizeof anflip);
+	const FBMode &m = h->modes[h->curMode];
+	if (!anflip) return kIOReturnUnsupported;
+	if (!md || !seq || w != m.srcW || rows != m.srcH || (stride & 63) || (off & 4095)) return kIOReturnNotAligned;
+	const uint64_t bytes = (uint64_t)stride * rows;
+	const uint32_t pages = (uint32_t)((bytes + 4095) / 4096);
+	if (!pages || pages + kFlipGuard > kFlipSlotPages || off + bytes > md->getLength()) return kIOReturnNoSpace;
+	const uint32_t po = pipeOff(h->pipe);
+
+	IOByteCount seg = 0;
+	int n = -1;
+	for (int i = 0; i < kFlipSlots; i++)
+		if (gFlip[i].md == md && gFlip[i].off == off && gFlip[i].bytes == bytes &&
+		    md->getPhysicalSegment(off, &seg, kIOMemoryMapperNone) == gFlip[i].pa0) { n = i; break; }
+	if (n < 0) {
+		const uint32_t live = rd32(h, PLANE_SURFLIVE + po) & ~0xfffu;
+		for (int i = 0; i < kFlipSlots; i++) {
+			if (!gFlip[i].md) { n = i; break; }
+			const uint32_t at = (uint32_t)(kFlipGGTT + (uint64_t)i * kFlipSlotPages * 4096);
+			if (at != live && (!gFlipped || at != gFlipAddr) && (n < 0 || gFlip[i].used < gFlip[n].used)) n = i;
+		}
+		if (n < 0) return kIOReturnNoResources;
+		flipDrop(h, n);
+		if (md->prepare() != kIOReturnSuccess) return kIOReturnVMError;
+		IOMemoryMap *map = md->map();
+		if (!map) { md->complete(); return kIOReturnNoMemory; }
+		if (!gFlipEmptyKnown) {
+			uint32_t o = (uint32_t)(h->mmioLen / 2) + (uint32_t)(kFlipGGTT >> 12) * 8;
+			gFlipEmptyPTE = rd32(h, o) | ((uint64_t)rd32(h, o + 4) << 32);
+			gFlipEmptyKnown = true;
+		}
+		uint64_t pa = 0, first = 0;
+		for (uint32_t i = 0; i < pages; i++) {
+			pa = md->getPhysicalSegment(off + (uint64_t)i * 4096, &seg, kIOMemoryMapperNone);
+			if (!pa || pa >> 39) {                   // 39 bits is what an entry holds
+				for (uint32_t j = 0; j < i; j++) flipPTE(h, n * kFlipSlotPages + j, gFlipEmptyPTE);
+				map->release();
+				md->complete();
+				return kIOReturnVMError;
+			}
+			if (!i) first = pa;
+			flipPTE(h, n * kFlipSlotPages + i, (pa & 0x7FFFFFF000ULL) | 1);
+		}
+		// the display engine reads a little past the end
+		for (uint32_t i = 0; i < kFlipGuard; i++) flipPTE(h, n * kFlipSlotPages + pages + i, (pa & 0x7FFFFFF000ULL) | 1);
+		wr32(h, GFX_FLSH_CNTL, 1);
+		// the entries must really be there: a plane pointed at an unbound address shows nothing at all
+		const uint32_t lo0 = rd32(h, (uint32_t)(h->mmioLen / 2) + (uint32_t)((kFlipGGTT >> 12) + n * kFlipSlotPages) * 8);
+		const uint32_t lo1 = rd32(h, (uint32_t)(h->mmioLen / 2) + (uint32_t)((kFlipGGTT >> 12) + n * kFlipSlotPages + pages - 1) * 8);
+		if (lo0 != (uint32_t)((first & 0x7FFFFFF000ULL) | 1) || lo1 != (uint32_t)((pa & 0x7FFFFFF000ULL) | 1)) {
+			for (uint32_t i = 0; i < pages + kFlipGuard; i++) flipPTE(h, n * kFlipSlotPages + i, gFlipEmptyPTE);
+			wr32(h, GFX_FLSH_CNTL, 1);
+			map->release();
+			md->complete();
+			return kIOReturnIOError;
+		}
+		md->retain();
+		if (surface) surface->retain();
+		gFlip[n] = {md, surface, map, off, bytes, first, 0, pages};
+	}
+	FlipSlot &s = gFlip[n];
+	s.used = ++gFlipClock;
+
+	// the display engine does not look into the CPU caches, where the GPU's last writes may still sit
+	const uint8_t *va = (const uint8_t *)s.map->getVirtualAddress() + off;
+	__asm__ volatile("mfence" ::: "memory");
+	for (uint64_t o = 0; o < bytes; o += 64) __asm__ volatile("clflushopt %0" :: "m"(va[o]));
+	__asm__ volatile("sfence" ::: "memory");
+
+	if (!gFlipped) {
+		gFwSurf = rd32(h, PLANE_SURF + po);
+		gFwStride = rd32(h, PLANE_STRIDE + po);
+	}
+	gFlipAddr = (uint32_t)(kFlipGGTT + (uint64_t)n * kFlipSlotPages * 4096);
+	clock_interval_to_deadline(100, kMillisecondScale, &gFlipDeadline);
+	*seq = ++gFlipSeqNo;
+	gFlipped = true;
+	wr32(h, PLANE_STRIDE + po, stride / 64);
+	wr32(h, PLANE_SURF + po, gFlipAddr);             // arms both: they change together at the next vertical blank
+	(void)rd32(h, PLANE_SURF + po);
+	return kIOReturnSuccess;
+}
+
+bool gen12FlipDone(FBHW *h, uint64_t seq)
+{
+	if (!gFlipped || seq != gFlipSeqNo) return true;
+	if ((rd32(h, PLANE_SURFLIVE + pipeOff(h->pipe)) & ~0xfffu) == gFlipAddr) return true;
+	return mach_absolute_time() >= gFlipDeadline;    // never leave a frame pending for good
+}
+
+void gen12FlipRestore(FBHW *h)
+{
+	if (!gFlipped) return;
+	const uint32_t po = pipeOff(h->pipe);
+	wr32(h, PLANE_STRIDE + po, gFwStride);
+	wr32(h, PLANE_SURF + po, gFwSurf);
+	(void)rd32(h, PLANE_SURF + po);
+	gFlipped = false;
+}
+
+void gen12FlipRelease(FBHW *h)
+{
+	gen12FlipRestore(h);
+	IOSleep(40);                                     // two frames: the display engine has left the surfaces
+	for (int i = 0; i < kFlipSlots; i++) flipDrop(h, i);
+}
+
+// ---- panel backlight: the PWM unit of the PCH (BXT style): CTL1 bit 31 enables it, FREQ is the period, DUTY the on time
+// (observed on the HP laptop with a Raptor Lake: ctl 0x80000000, period 0x4b00, duty 0xf00).
+namespace { const uint32_t BLC_PWM_CTL1 = 0xC8250, BLC_PWM_FREQ = 0xC8254, BLC_PWM_DUTY = 0xC8258; }
+
+bool gen12BacklightProbe(FBHW *h)
+{
+	uint32_t ctl = rd32(h, BLC_PWM_CTL1), freq = rd32(h, BLC_PWM_FREQ), duty = rd32(h, BLC_PWM_DUTY);
+	if (!(ctl & ENABLE) || !freq || freq == 0xffffffff || duty > freq) return false;
+	h->blPeriod = freq;
+	h->blDuty = duty;
+	h->hasBacklight = true;
+	FB_LOG("backlight: PWM period %u duty %u (%u%%)", freq, duty, (uint32_t)((uint64_t)duty * 100 / freq));
+	return true;
+}
+
+void gen12BacklightSet(FBHW *h, uint32_t level, uint32_t maxLevel)
+{
+	if (!h->hasBacklight || !maxLevel) return;
+	if (level > maxLevel) level = maxLevel;
+	uint32_t duty = (uint32_t)((uint64_t)h->blPeriod * level / maxLevel);
+	uint32_t floor = h->blPeriod / 50;                 // never fully dark: 2%
+	if (duty < floor) duty = floor;
+	wr32(h, BLC_PWM_DUTY, duty);
+	h->blDuty = duty;
+}
+
+uint32_t gen12BacklightGet(FBHW *h, uint32_t maxLevel)
+{
+	if (!h->hasBacklight || !h->blPeriod) return maxLevel;
+	return (uint32_t)((uint64_t)h->blDuty * maxLevel / h->blPeriod);
+}

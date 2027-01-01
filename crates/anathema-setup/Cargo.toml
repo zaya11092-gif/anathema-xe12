@@ -1,0 +1,19 @@
+[package]
+name = "anathema-setup"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "anathema_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anathema-esp"
+path = "src/bin/esp.rs"
+
+[dependencies]
+anathema-kc = { path = "../anathema-kc" }
+anathema-media = { path = "../anathema-media" }
+tempfile = "3"

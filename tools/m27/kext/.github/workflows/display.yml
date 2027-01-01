@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: MIT
+name: Display host tests
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - AnathemaACPIPlatform/wake_light.h
+      - AnathemaACPIPlatform/tests/wake_light_test.cpp
+      - AnathemaFB/**
+      - AnathemaRadeon/lkpi/xkpi_screens.h
+      - AnathemaAccel/**
+      - AnathemaMetalNub/Info.plist
+      - AnathemaPlatform/laptop_glue.h
+      - AnathemaPlatform/panel_call.h
+      - shared/**
+      - .github/workflows/display.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: display-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: Framebuffer and display pipe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: clang
+      CXX: clang++
+      UBSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ACPI display wake policy
+        run: |
+          "$CXX" -std=gnu++17 -Wall -Wextra -Werror -pthread -O1 -g \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            AnathemaACPIPlatform/tests/wake_light_test.cpp -o "$RUNNER_TEMP/display-wake"
+          "$RUNNER_TEMP/display-wake"
+      - name: Display pipe fault tests
+        working-directory: AnathemaAccel
+        run: |
+          "$CXX" -std=gnu++17 -Wall -Wextra -Werror -pthread -O1 -g \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            faulttest.cpp -o "$RUNNER_TEMP/display-faults"
+          "$RUNNER_TEMP/display-faults"
+      - name: Framebuffer host suite
+        run: bash AnathemaFB/test.sh

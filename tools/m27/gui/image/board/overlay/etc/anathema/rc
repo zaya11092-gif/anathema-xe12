@@ -1,0 +1,89 @@
+#!/bin/sh
+# Hardware bring-up. Everything here is logged to /run/anathema/boot.log (the debug port serves it).
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+mkdir -p /run/anathema
+exec >>/run/anathema/boot.log 2>&1
+say() { echo "[$(cut -d' ' -f1 /proc/uptime)] $*"; }
+say "anathema installer image $(cat /etc/anathema/image-id 2>/dev/null)"
+hostname anathema
+ip link set lo up
+echo 3 > /proc/sys/kernel/printk
+# nothing the keyboard can do reaches the kernel: no SysRq, no Ctrl+Alt+Del (inittab has no action for it)
+echo 0 > /proc/sys/kernel/sysrq
+echo 0 > /proc/sys/kernel/ctrl-alt-del
+
+# drivers for what is there, by modalias. Called twice: the second pass sees what the first one's buses found.
+# Some buses have no modalias file and only name it in uevent, among them MHI: a Qualcomm Wi-Fi 6 or 7 card shows
+# up on it once its firmware runs, and gets no network interface before qrtr-mhi is loaded for it.
+coldplug() {
+	{
+		find /sys/devices -name modalias -type f -exec cat {} +
+		find /sys/devices -name uevent -type f -exec sed -n 's/^MODALIAS=//p' {} +
+	} 2>/dev/null | sort -u | xargs -r modprobe -abq 2>/dev/null
+}
+
+# The firmware pack, on the installer's own stick: Wi-Fi firmware and a few large wired ones. It is mounted
+# before drivers are loaded, so each finds its firmware the first time it asks. A network boot has no stick,
+# and does not need one: it already has a wire. (USB storage and the common disk controllers are built in.)
+media=/run/anathema/media
+if grep -q 'anathema\.boot=fs' /proc/cmdline; then
+	mkdir -p $media /run/anathema/fw
+	n=0
+	while [ $n -lt 40 ]; do
+		for dev in $(blkid 2>/dev/null | grep 'LABEL="ANATHEMA"' | cut -d: -f1); do
+			mount -t vfat -o ro,nodev,nosuid,noexec "$dev" $media 2>/dev/null || continue
+			if [ "$(cat $media/anathema/image-id 2>/dev/null)" = "$(cat /etc/anathema/image-id)" ]; then
+				# the drive this came from is the boot medium: the installer never offers it
+				basename "$(readlink -f "/sys/class/block/$(basename "$dev")/..")" > /run/anathema/boot-disk
+				break 2
+			fi
+			umount $media
+		done
+		n=$((n + 1)); sleep 0.25
+	done
+	# The pack is read off the stick here, later than everything else, so it has a sum of its own. A read that comes
+	# wrong is made once more, past the caches. Then the page about the stick takes the installer's place
+	# (run-installer). A stick that was not found at all is not judged here: that may as well be a missing driver.
+	dev=$(awk -v m=$media '$2 == m {print $1; exit}' /proc/mounts)
+	pack_read() {
+		cp $media/anathema/wifi.sqfs /run/anathema/wifi.sqfs || return 1
+		[ ! -f /etc/anathema/pack.sha256 ] || [ "$(sha256sum /run/anathema/wifi.sqfs | cut -d' ' -f1)" = "$(cat /etc/anathema/pack.sha256)" ]
+	}
+	good=
+	if [ -n "$dev" ] && { [ -f /etc/anathema/pack.sha256 ] || [ -f $media/anathema/wifi.sqfs ]; }; then
+		if pack_read; then
+			good=1
+		else
+			say "the firmware pack came off the stick wrong: reading it once more"
+			umount $media && echo 3 > /proc/sys/vm/drop_caches && mount -t vfat -o ro,nodev,nosuid,noexec "$dev" $media && pack_read && good=1
+			[ -n "$good" ] || { say "the firmware pack cannot be read"; : > /run/anathema/stick-unreadable; }
+		fi
+		# into RAM, so the firmware does not hold the stick. A stick with a copy of macOS is still read during the
+		# installation: it stays in until that has been copied
+		if [ -n "$good" ] && mount -t squashfs -o loop,ro /run/anathema/wifi.sqfs /run/anathema/fw; then
+			echo -n /run/anathema/fw/lib/firmware > /sys/module/firmware_class/parameters/path
+			say "firmware pack mounted: $(du -sh /run/anathema/wifi.sqfs | cut -f1) (boot medium: $(cat /run/anathema/boot-disk 2>/dev/null))"
+		elif [ -n "$good" ]; then
+			say "the firmware pack could not be mounted"
+		fi
+	else
+		say "no firmware pack on the boot medium (waited $n quarter seconds)"
+	fi
+	mountpoint -q $media && umount $media
+fi
+
+# hotplug: mdev loads the driver of whatever appears from here on (a USB network adapter, a phone, a dock). It listens
+# before the drivers are loaded, because some of them bring up a further device that is announced only once.
+mdev -d
+coldplug
+coldplug
+# An iPhone shares its connection over USB only with a computer it has been told to trust: usbmuxd does that
+# pairing (the phone asks "Trust This Computer?"), after which the kernel's ipheth card gets its link.
+if [ -x /usr/sbin/usbmuxd ]; then
+	mkdir -p /var/lib/lockdown /var/run
+	# it stays in the foreground by itself: put behind, so the start-up goes on (it once did not, and nothing came up)
+	# and is started again should it ever end: without it, an iPhone that is unplugged and plugged in again stays silent.
+	# What the phone was told to trust is in /var/lib/lockdown and holds until the PC is switched off
+	(while :; do usbmuxd -U root -l /run/anathema/usbmuxd.log; sleep 2; done) </dev/null >/dev/null 2>&1 &
+fi
+say "drivers loaded: $(lsmod | wc -l) modules; network interfaces: $(ls /sys/class/net | tr '\n' ' ')"

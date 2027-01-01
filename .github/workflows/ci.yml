@@ -1,0 +1,415 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, "release/**"]
+
+permissions:
+  contents: read
+
+# Linux and Windows only, so a missing Mac never holds this up. Everything that needs a Mac is in mac.yml.
+# An older run of the same branch ends when a new one starts: nothing here is filtered by files, so the newer
+# run tests all the older one would have.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  uefi:
+    name: UEFI loader
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-unknown-uefi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: tools/build-loader.sh --locked
+      - name: A second build, from another folder, is the same file
+        run: |
+          set -euo pipefail
+          git clone -q . "$RUNNER_TEMP/again"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/again-target" "$RUNNER_TEMP/again/tools/build-loader.sh" --locked
+          cmp target/x86_64-unknown-uefi/release/anathema-xboot.efi "$RUNNER_TEMP/again-target/x86_64-unknown-uefi/release/anathema-xboot.efi"
+      - name: The update helper recognises this loader
+        run: ANATHEMA_LOADER_EFI="$PWD/target/x86_64-unknown-uefi/release/anathema-xboot.efi" cargo test --locked -p anathema-xboot --test update_fallback built_loader
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uefi-loader
+          if-no-files-found: error
+          path: |
+            target/x86_64-unknown-uefi/release/anathema-xboot.efi
+
+  installer-linux:
+    name: Linux installer (GTK4)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+      - name: GTK4 development packages
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev pkg-config
+      # a workspace of its own: the workspace jobs never build it
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: installers/linux
+      - run: cargo build --locked -p anathema-flash
+      - name: Controller tests, with the real helper and a fake drive
+        env:
+          ANATHEMA_FLASH: ${{ github.workspace }}/target/debug/anathema-flash
+        run: cargo test --locked --manifest-path installers/linux/Cargo.toml
+      - run: cargo build --locked --manifest-path installers/linux/Cargo.toml
+      - name: The app flashes a test image to a file (auto mode, no display)
+        run: |
+          set -euo pipefail
+          info=$(target/debug/anathema-flash test-release --out "$RUNNER_TEMP/rel" --version 0.0.1 --mb 8)
+          key=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["test_key"])' "$info")
+          want=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["raw_sha256"])' "$info")
+          cp target/debug/anathema-flash installers/linux/target/debug/
+          ANATHEMA_FLASH_AUTORUN=1 ANATHEMA_FLASH_TEST_KEY="$key" ANATHEMA_FLASH_FAKE_DISK="$RUNNER_TEMP/drive.img" \
+            ANATHEMA_FLASH_BASE="$RUNNER_TEMP/rel" ANATHEMA_FLASH_VERSION=0.0.1 installers/linux/target/debug/anathema-installer
+          [ "$(sha256sum "$RUNNER_TEMP/drive.img" | cut -d' ' -f1)" = "$want" ]
+      - name: The packaged tarball carries its licences
+        run: installers/linux/test-package.sh
+
+  installer-gui:
+    # the graphical installer is a workspace of its own (tools/m27/gui): the workspace jobs never build or test it.
+    # Its tests need no display, no network and no disk: they drive the UI against a simulated PC and a fake core.
+    name: Graphical installer (tools/m27/gui)
+    runs-on: ubuntu-24.04
+    steps:
+      # with the drivers: a test compares the installer's RAID marks with those of AnathemaDriveGuard
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: tools/m27/gui
+      - run: cargo test --locked --manifest-path tools/m27/gui/Cargo.toml
+      - name: Scripts parse
+        run: python3 tools/m27/gui/test_e2e.py && python3 tools/m27/gui/image/test_mkimage.py && python3 tools/m27/gui/image/test_build.py && python3 tools/m27/gui/image/test_mkefi.py && python3 -m py_compile tools/m27/gui/e2e.py tools/m27/gui/image/mkefi.py tools/m27/gui/image/mkimage.py tools/m27/gui/image/board/firmware.py && python3 -c "import ast,sys; ast.parse(open('tools/m27/gui/anathema-installer-debug').read())"
+
+  m27aot:
+    # m27aot is a workspace of its own (tools/m27/aot): the workspace jobs above never build or test it
+    name: m27aot (${{ matrix.features }})
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [default, cranelift]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: tools/m27/aot
+          key: ${{ matrix.features }}
+      - name: cargo test
+        working-directory: tools/m27/aot
+        run: cargo test --release ${{ matrix.features == 'cranelift' && '--features cranelift' || '' }}
+      # package.sh relies on it: a runtime from the same sources passes, one without aot_abi.c's functions is refused
+      - name: m27aot checks its runtime objects
+        working-directory: tools/m27/aot
+        run: |
+          cargo build --release ${{ matrix.features == 'cranelift' && '--features cranelift' || '' }}
+          ./target/release/m27aot --build-rt "$RUNNER_TEMP/rt"
+          ./target/release/m27aot --check-rt "$RUNNER_TEMP/rt"
+          cp "$RUNNER_TEMP/rt/aot_eh.c.o" "$RUNNER_TEMP/rt/aot_abi.c.o"
+          if ./target/release/m27aot --check-rt "$RUNNER_TEMP/rt" 2>err.txt; then echo "an incomplete runtime passed"; exit 1; fi
+          grep _aot_call_vafmt err.txt
+
+  test:
+    name: Host tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-unknown-uefi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked -p anathema-bootlog
+      - name: Updater (signed ESP updates)
+        if: runner.os != 'Windows'
+        run: cargo test --locked -p anathema-update -p anathema-driver
+      - name: Check diagnostic image and interrupted saves
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v sgdisk || ! command -v sfdisk || ! command -v mkfs.vfat || ! command -v mcopy; then
+            sudo apt-get update && sudo apt-get install -y gdisk fdisk dosfstools mtools
+          fi
+          cargo build --locked -p anathema-bootlog
+          python3 -B tools/m27/r273/usb/test_bootlog.py target/debug/anathema-bootlog --with-sgdisk
+          python3 -B tools/m27/r273/usb/test_export.py target/debug/anathema-bootlog --with-mtools
+      - name: Build Windows log reader
+        if: runner.os == 'Windows'
+        run: cargo build --locked -p anathema-bootlog --release
+      - name: Check Windows report export on disposable images
+        if: runner.os == 'Windows'
+        run: python -B tools/m27/r273/usb/test_export.py target/release/anathema-bootlog.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: windows-bootlog
+          if-no-files-found: error
+          path: target/release/anathema-bootlog.exe
+      # the outside APFS checkers, built from pinned sources (GPL, used only to check our images, never shipped):
+      # without them the apfsck and apfs-fuse tests would have nothing to check with
+      - name: Build apfsck and apfs-fuse
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq cmake fuse3 libfuse3-dev zlib1g-dev libbz2-dev
+          cd "$RUNNER_TEMP"
+          fetch() { git init -q "$1" && git -C "$1" fetch -q --depth 1 "https://github.com/$2" "$3" && git -C "$1" checkout -q FETCH_HEAD; }
+          fetch apfsprogs linux-apfs/apfsprogs b9c4cb404f88ffab6c4f260bbab29a8fb4784907
+          git -C apfsprogs apply "$GITHUB_WORKSPACE/tools/apfsck/type8.patch"  # apfsck rejects type 8 forks without it
+          make -s -C apfsprogs/apfsck
+          fetch apfs-fuse sgan81/apfs-fuse 66b86bd525e8cb90f9012543be89b1f092b75cf3
+          git -C apfs-fuse submodule update -q --init --depth 1
+          cmake -S apfs-fuse -B apfs-fuse/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_CXX_FLAGS="-include cstdint" > /dev/null
+          cmake --build apfs-fuse/build --target apfs-fuse -j"$(nproc)" > /dev/null
+          echo "APFSCK=$RUNNER_TEMP/apfsprogs/apfsck/apfsck" >> "$GITHUB_ENV"
+          echo "APFS_FUSE=$RUNNER_TEMP/apfs-fuse/build/apfs-fuse" >> "$GITHUB_ENV"
+      # nothing here runs on Windows any more: the media tools are linux/macOS build-machine code
+      - run: cargo test -p anathema-media
+        if: runner.os != 'Windows'
+      - run: cargo test -p anathema-kc
+        if: runner.os != 'Windows'
+      - run: cargo test -p anathema-xboot
+        if: runner.os != 'Windows'
+      - run: cargo test -p anathema-test
+        if: runner.os != 'Windows'
+      # arm64 app translation daemon: unix only (it runs on the guest)
+      - run: cargo test -p anathema-translate
+        if: runner.os != 'Windows'
+      - run: cargo test -p anathema-setup --lib --test kernel_files
+        if: runner.os != 'Windows'
+      - run: cargo check -p anathema-setup --bin anathema-esp
+        if: runner.os != 'Windows'
+
+  flash:
+    name: USB flasher (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # signed sums, resumable download, the drive gate (system, internal and wrong drives refused), write and read back
+      # the tests on real block devices run beside this, in flash-devices
+      - run: cargo test --locked -p anathema-flash --lib --bins --test drive_swap --test flash --test macos --test mac_device --test readback --test windows_helper_env
+      - run: cargo build --locked -p anathema-flash
+      # to try on a real PC before it is released
+      - name: Build a release binary to try
+        if: runner.os == 'Windows'
+        run: cargo build --locked --release -p anathema-flash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: flash-windows-test
+          if-no-files-found: error
+          path: target/release/anathema-flash.exe
+      # the commands the three apps run, then the terminal app's auto mode, flashing a file with a throwaway test key
+      - name: Flash a test image to a file (fetch, disks, write, TUI auto mode)
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -I tools/flash/auto-e2e.py target/debug/anathema-flash
+      - name: Terminal app in a pseudo terminal, every screen
+        if: runner.os != 'Windows'
+        run: python3 -I tools/flash/tui-e2e.py target/debug/anathema-flash
+      - name: The release binary has no test hooks
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --release -p anathema-flash
+          ! strings target/release/anathema-flash | grep -q -e ANATHEMA_FLASH_FAKE_DISK -e ANATHEMA_FLASH_TEST_KEY
+
+  flash-devices:
+    name: USB flasher on block devices (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # windows_device.rs writes virtual disks, linux_device.rs loop devices (which takes root): a skip is a failure
+      - name: The writer on virtual disks
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p anathema-flash --test windows_device
+        env:
+          ANATHEMA_DEVICE_TESTS: required
+      - name: The writer on loop devices
+        if: runner.os == 'Linux'
+        run: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' ANATHEMA_DEVICE_TESTS=required cargo test --locked -p anathema-flash --test linux_device
+
+  installer-windows:
+    name: Windows app (WinUI 3)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+      - run: cargo build --locked -p anathema-flash
+      - name: Logic tests, with the real helper and a fake drive
+        env:
+          ANATHEMA_FLASH: ${{ github.workspace }}\target\debug\anathema-flash.exe
+        run: dotnet test installers/windows/Tests/Anathema.Tests.csproj -c Release
+      - name: Build the app
+        shell: pwsh
+        run: installers/windows/build.ps1 -Flash "$PWD\target\debug\anathema-flash.exe" -Out "$PWD\out" -Version 0.0.0
+      - name: The zip, unpacked and opened as a person would
+        shell: pwsh
+        run: installers/windows/test-package.ps1 -Zip "$PWD/out/Anathema-windows-x64-0.0.0.zip" -Out "$PWD/package-pictures"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-package-pictures
+          if-no-files-found: ignore
+          path: package-pictures
+      - name: Pictures of the error screens
+        shell: pwsh
+        run: |
+          cargo build --locked -p anathema-flash --example fake_errors
+          $app = (Get-ChildItem -Directory out/Anathema-windows-* | Select-Object -First 1).FullName
+          installers/windows/screenshots.ps1 -App "$app/files/Anathema.exe" -Fake "$PWD/target/debug/examples/fake_errors.exe" -Out "$PWD/shots"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-error-screens
+          if-no-files-found: ignore
+          path: shots
+      - name: The app flashes a test image to a file (auto mode)
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$PWD/target/debug/anathema-flash"
+          info=$("$exe" test-release --out "$RUNNER_TEMP/rel" --version 0.0.1 --mb 8)
+          key=$(python -c 'import sys,json;print(json.loads(sys.argv[1])["test_key"])' "$info")
+          want=$(python -c 'import sys,json;print(json.loads(sys.argv[1])["raw_sha256"])' "$info")
+          app=$(ls -d out/Anathema-windows-*/ | head -1)
+          ANATHEMA_FLASH_AUTORUN=1 ANATHEMA_FLASH_AUTORUN_LOG="$RUNNER_TEMP/app.log" ANATHEMA_FLASH_TEST_KEY="$key" ANATHEMA_FLASH_FAKE_DISK="$RUNNER_TEMP/drive.img" \
+            ANATHEMA_FLASH_BASE="$RUNNER_TEMP/rel" ANATHEMA_FLASH_VERSION=0.0.1 \
+            powershell -NoProfile -Command "\$p = Start-Process -FilePath (Resolve-Path '$app/Anathema.exe').Path -Wait -PassThru; exit \$p.ExitCode" || echo "app exit code $?"
+          echo "--- app log"; cat "$RUNNER_TEMP/app.log" 2>/dev/null || echo "(no log)"
+          ls -l "$RUNNER_TEMP/drive.img" "$RUNNER_TEMP/rel" || true
+          got=$(sha256sum "$RUNNER_TEMP/drive.img" | cut -d' ' -f1 | tr -d '\\')
+          echo "got $got want $want"
+          [ "$got" = "$want" ] || { echo "::error::the written file is not the image"; exit 1; }
+
+  kext-tests:
+    # every host test of our kexts, with the address and undefined behaviour sanitizers. They need no kernel
+    # headers. That the kexts compile and link is checked on a Mac (mac.yml).
+    name: Kext host tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - run: tools/ci/kext-host-tests.sh
+
+  scripts:
+    name: Script syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - name: shell scripts
+        run: |
+          fail=0
+          while IFS= read -r -d '' f; do
+            case "$(head -n 1 "$f")" in
+              '#!'*zsh*) shell=zsh ;;
+              '#!/bin/sh'* | '#!/usr/bin/env sh'*) shell=sh ;;
+              *) shell=bash ;;
+            esac
+            if [ "$shell" = zsh ] && ! command -v zsh >/dev/null; then
+              sudo apt-get update && sudo apt-get install -y zsh
+            fi
+            "$shell" -n "$f" || fail=1
+          done < <(git ls-files --recurse-submodules -z '*.sh')
+          exit "$fail"
+      - name: Target KDK preflight
+        run: bash tools/m27/r273/pipeline/test-kdk.sh
+      - name: A check that must stop the build stops it every time
+        run: tools/m27/r273/pipeline/test_pipe_checks.sh
+      - name: Secure Boot texts name the BitLocker key first
+        run: python3 -B tools/test_secure_boot_texts.py
+      - name: Boot log comparison
+        run: python3 -B tools/test_boot_compare.py
+      - name: Which parts the Mac workflow runs
+        run: tools/ci/test-changes.sh
+      - name: The source archive holds the drivers
+        run: tools/release/test-source-tarball.sh
+      - name: Startup partition check
+        run: tools/m27/r273/usb/test-esp-check.sh
+      - name: Boot logger utility selection
+        run: python3 -B tools/m27/r273/pipeline/test_bootlog_tools.py
+      - name: Test the shared cache's text patch (OpenCL without a CPU engine)
+        run: python3 -B tools/m27/r273/pipeline/test_gen_cache.py
+      - name: Test the shared cache's rule for system folders
+        run: python3 -B tools/m27/r273/pipeline/test_sysfolders.py
+      - name: Core Image in WindowServer (its code, run here)
+        run: python3 -B tools/m27/r273/pipeline/test_cisoft.py
+      - name: python scripts
+        shell: python
+        run: |
+          import subprocess, sys
+          names = subprocess.check_output(["git", "ls-files", "--recurse-submodules", "-z", "*.py"]).split(b"\0")
+          failed = False
+          for name in filter(None, names):
+              path = name.decode()
+              try:
+                  with open(path, "rb") as f:
+                      compile(f.read(), path, "exec")  # compiles in memory, no __pycache__
+              except (SyntaxError, ValueError) as e:
+                  print(f"{path}: {e}")
+                  failed = True
+          sys.exit(failed)
+
+  xcp3:
+    name: xcp3.bin matches its source
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # the blob is compiled code, so the compiler is pinned to the major version it is built with (clang 23):
+      # 23.1.5 and apt.llvm.org's 23.1.8 give the same bytes; Ubuntu's own clang 18 makes it 0x704 bytes, over the
+      # loader's 0x700. apt.llvm.org keeps only the newest 23.x, so a later point release that changes the code
+      # shows up here as a failure, and the blob is rebuilt with tools/xcp/mkxcp.sh
+      - name: clang 23
+        run: |
+          sudo wget -qO /etc/apt/trusted.gpg.d/apt.llvm.org.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+          echo "deb [signed-by=/etc/apt/trusted.gpg.d/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-23
+      - run: CC=clang-23 tools/xcp/check_xcp3.sh

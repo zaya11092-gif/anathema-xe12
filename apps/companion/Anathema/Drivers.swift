@@ -1,3 +1,4 @@
+import AnathemaEngine
 import SwiftUI
 
 // Drivers a person adds. The tool that checks, tries and removes them is not part of the app: the app shows what it says.
@@ -24,6 +25,16 @@ struct DriverRefusal: Equatable, Hashable {
         "class-clash": "It can't be used together with another driver that is already here.",
         "already-added": "This PC already uses exactly this driver.",
         "cannot-join": "It can't be fitted into this version of macOS.",
+        "update-first": "Anathema has to be updated first. Then this driver can be tried.",
+        "download": "It couldn't be downloaded. Check your internet connection and try again.",
+        "damaged-download": "The file from Anathema is damaged. Try again later.",
+        "no-answer": "The driver service isn't answering. Restarting your PC may help.",
+        "list-bad": "It couldn't be checked that this driver is from Anathema, so nothing was added.",
+        "list-old": "This PC has seen a newer list of drivers. Try again later.",
+        "list-withdrawn": "This driver was withdrawn.",
+        "list-mismatch": "The download isn't what Anathema signed. Try again.",
+        "list-other-macos": "It is made for another version of macOS.",
+        "list-other-pc": "It isn't made for the parts of this PC.",
         "descriptions-full": "There is no room for another driver. Remove one first.",
     ]
     var sentence: String {
@@ -37,15 +48,20 @@ struct DriverRefusal: Equatable, Hashable {
 
 /// Why something couldn't be done, when the reason is this PC or this moment and not the file.
 enum DriverTrouble {
-    static func sentence(_ code: String, neededMB: Int? = nil, freeMB: Int? = nil) -> String {
+    static func sentence(_ code: String, neededMB: Int? = nil, freeMB: Int? = nil, canGoBack: Bool = false) -> String {
         switch code {
         case "descriptions-full": "There is no room for another driver. Remove one first."
+        case "damaged-download": "The file from Anathema is damaged. Try again later."
+        case "no-answer": "The driver service isn't answering. Restarting your PC may help."
         case "password": "The password wasn't accepted. Try again."
         case "not-admin": "Only an administrator of this PC can add, keep or remove drivers."
         case "check-first": "Too much time has passed since the file was looked at. Add it again."
         case "trial-running": "Another driver is on trial. Keep or remove that one first."
+        case "system-too-old": "Anathema has to be updated first. Then drivers can be added to this PC."
         case "no-parts": "This installation can't add drivers. A new installation of Anathema can, but installing erases the drive, so save your files first."
-        case "parts-other": "Drivers can't be added to this installation right now. Nothing was changed. Tell us in Report."
+        case "parts-other": canGoBack
+            ? "The last update came without the files for adding drivers. To add one, open General, then Software Update, and choose Go Back."
+            : "The files for adding drivers are missing from this version of Anathema. Tell us in Report."
         case "no-room":
             if let neededMB, let freeMB { "There isn't enough room on the startup partition: it takes \(neededMB) MB, and \(freeMB) MB are free." }
             else { "There isn't enough room on the startup partition." }
@@ -54,6 +70,7 @@ enum DriverTrouble {
         case "no-boot-partition": "The partition this PC starts from wasn't found. Tell us in Report."
         case "not-in-trial": "It can only be kept while it is on trial. Add the file again to try it once more."
         case "unknown-driver": "It is no longer in the list."
+        case "nothing-left-out": "No driver of this PC is turned off any more."
         case "busy": "Something else is being added or removed. Try again in a moment."
         default: "Try again. If it keeps happening, tell us in Report."
         }
@@ -66,13 +83,20 @@ struct DriverNotice: Equatable {
     let code, name: String
     /// Why it was turned off, when that's known.
     var reason: String?
+    /// The names of the others the same happened to.
+    var more: [String] = []
 
     var sentence: String? {
-        switch code {
+        let one = more.isEmpty
+        let names = ([name] + more).formatted(.list(type: .and))
+        return switch code {
         case "trial-failed": "This PC didn't start with \(name), so the driver is off."
-        case "off-bad-starts": "This PC had trouble starting twice, so \(name) is off."
+        case "off-bad-starts": "This PC had trouble starting twice, so \(names) \(one ? "is" : "are") off."
         case "off-after-update":
-            reason == "parts-other" ? "The update turned off \(name)." : "The update turned off \(name), because it doesn't fit the new version."
+            reason == "parts-other" ? "The update turned off \(names), because it came without the files for adding drivers." : "The update turned off \(names), because \(one ? "it doesn't" : "they don't") fit the new version."
+        case "set-aside":
+            one ? "Anathema now comes with its own driver in place of \(names), so the one you added is off."
+                : "Anathema now comes with its own drivers in place of \(names), so the ones you added are off."
         case "trial-over": "The trial of \(name) is over. Nobody chose to keep it, so it is off."
         case "rejoined": "The drivers you added are ready for the new version. They are back after a restart."
         default: nil
@@ -80,46 +104,20 @@ struct DriverNotice: Equatable {
     }
 }
 
-/// The public list of drivers, in the form of list.json in summythq/anathema-drivers. It is for showing what exists
-/// and nothing else: trying or installing needs the signed list, which doesn't exist yet. The app compares it with
-/// this PC's parts by itself, so nothing about the PC is sent anywhere.
-struct DriverList: Codable, Equatable {
-    enum Level: String, Codable {
-        case approved, test
-        var word: String { self == .test ? "Test" : "Approved" }
-    }
-    struct Tested: Codable, Equatable { let pc, hardware: String }
-    struct Entry: Codable, Equatable, Identifiable {
-        let id, name, version, maker, about, licence, macos: String
-        /// Hardware ids, such as "pci:14e4:4359".
-        let hardware: [String]
-        let level: Level
-        /// PCs it ran on.
-        let tested: [Tested]
-        /// Who read its source.
-        let checkedBy: [String]
-        /// Its folder in the repository, such as "drivers/x".
-        let folder: String
-
-        var page: URL? { URL(string: "https://github.com/summythq/anathema-drivers/tree/main/\(folder)") }
-    }
-    let format: Int
-    let drivers: [Entry]
-
-    /// Nil for another format, a broken answer, or a folder that would lead anywhere but into the repository.
-    static func read(_ data: Data) -> DriverList? {
-        guard data.count <= 5 << 20, let list = try? JSONDecoder().decode(DriverList.self, from: data), list.format == 1,
-              list.drivers.allSatisfy({ entry in
-                  entry.folder.wholeMatch(of: /drivers\/[a-z0-9]+(-[a-z0-9]+)*/) != nil
-                  && [entry.name, entry.maker, entry.about, entry.version].allSatisfy { $0.count <= 200 && !$0.unicodeScalars.contains { [.control, .format].contains($0.properties.generalCategory) } }
-              }) else { return nil }
-        return list
-    }
+/// A driver of the signed release that is for this PC.
+struct DriverOffer: Equatable, Identifiable {
+    let driver: ListedDriver
+    /// The parts it is for, as "pci:14e4:4359". None when it goes by the processor or a part of the board.
+    var parts: Set<String> = []
+    var id: String { driver.id }
+    /// "14e4:4359", for a chip that has no name here.
+    var chips: String { parts.sorted().map { String($0.drop { $0 != ":" }.dropFirst()) }.joined(separator: ", ") }
 }
 
 /// What the tool found in a file, before anything is added.
 struct DriverFile: Identifiable, Equatable {
-    enum Verdict: Equatable { case fits(String), noPart, unknown, refused(DriverRefusal) }
+    /// `forThisPC`: the release says it fits, and there is no one part to name.
+    enum Verdict: Equatable { case fits(String), forThisPC, noPart, unknown, refused(DriverRefusal) }
     var id: String { identifier + version }
     let name, identifier, version, fileName: String
     /// Nil when the file doesn't say.
@@ -128,8 +126,8 @@ struct DriverFile: Identifiable, Equatable {
     var verdict: Verdict
     /// The version it takes the place of.
     var replaces: String?
-    /// From the list, with what is known about it. Nil for a file from elsewhere.
-    var listed: DriverList.Entry?
+    /// From the signed release, with what it says. Nil for a file from elsewhere.
+    var listed: ListedDriver?
     /// Only the service may say so.
     var fromAnathema = false
     /// What `try` sends back, so that exactly the checked file is added.
@@ -138,14 +136,26 @@ struct DriverFile: Identifiable, Equatable {
     var replacesBuiltIn: String?
     /// The part's hardware id, when the service names one.
     var device: String?
+    /// The driver that waited to be tried until this one took its place.
+    var pushedOut: String?
+    /// The driver service didn't answer, so this says nothing about the file.
+    var unanswered = false
 
     var madeBy: String {
         if fromAnathema { return "Anathema" }
-        if listed != nil { return maker ?? "Not known" }
         return maker.map { "The file says: \($0)" } ?? "Not known"
     }
 
     var usable: Bool { if case .refused = verdict { false } else { true } }
+}
+
+struct DriverChange: Equatable {
+    /// Trying our own turned-off drivers again: no one row of the added ones.
+    static let retry = "retry"
+    /// The added driver's id.
+    let id: String
+    /// What happens at the moment, in words.
+    var step: String
 }
 
 struct AddedDriver: Identifiable, Equatable {
@@ -165,11 +175,15 @@ struct AddedDriver: Identifiable, Equatable {
         case trialFailed
         /// An update turned it off.
         case offAfterUpdate
+        /// An update brought Anathema's own driver for the same part, as new or newer. Nothing is wrong.
+        case setAside
         /// Off for a reason this app doesn't know.
         case off
 
         /// Listed, not in use.
-        var isOff: Bool { [.leftOut, .trialOver, .trialFailed, .offAfterUpdate, .off].contains(self) }
+        var isOff: Bool { [.leftOut, .trialOver, .trialFailed, .offAfterUpdate, .setAside, .off].contains(self) }
+        /// Off because something went wrong or was left undone.
+        var isTrouble: Bool { isOff && self != .setAside }
     }
     var id: String { file.identifier }
     let file: DriverFile
@@ -178,19 +192,30 @@ struct AddedDriver: Identifiable, Equatable {
     /// Whether it is in use in this start.
     var running = true
     var reason: String?
+    /// False: it was added for this start, but no part of this PC is using it, as when it didn't load.
+    var inUse: Bool?
+    /// The driver that runs the part in its place.
+    var instead: String?
+
+    var unused: Bool { running && inUse == false && (state == .kept || state == .trying) }
+    var unusedWhy: String {
+        instead.map { "\($0) runs the part instead." } ?? "It may not have started, or this PC has no part for it."
+    }
 
     var about: String {
         switch state {
         case .waiting: "Starts with the next restart"
         case .trying: "On trial, until you restart"
-        case .kept: running ? "On since \(added.formatted(date: .abbreviated, time: .omitted))" : "On from the next restart"
+        case .kept: unused ? "On, but not in use. \(unusedWhy)" : running ? "On since \(added.formatted(date: .abbreviated, time: .omitted))" : "On from the next restart"
         case .leaving: "Gone after the next restart"
         case .leftOut: "Left out, because this PC didn't start well with it"
         case .trialOver: "Off, because nobody chose to keep it. To try it again, add the file again."
         case .trialFailed: "Off, because this PC didn't start with it."
         case .offAfterUpdate:
-            if let reason, let why = DriverRefusal.sentences[reason] { "Off since the last update. \(why)" }
+            if reason == "parts-other" { "Off since the last update. Once drivers can be added again, add the file again." }
+            else if let reason, let why = DriverRefusal.sentences[reason] { "Off since the last update. \(why)" }
             else { "Off since the last update. To try it again, add the file again." }
+        case .setAside: "Off, because Anathema now comes with its own driver for this."
         case .off: "Off."
         }
     }
@@ -219,24 +244,45 @@ struct BuiltInDriver: Identifiable, Equatable {
 struct PartNeed: Identifiable {
     var id: String { part.name }
     let part: Part
-    let drivers: [DriverList.Entry]
+    let drivers: [DriverOffer]
 }
 
 extension PCModel {
+    /// The offers that aren't added yet. One that was left out may be tried again.
+    func offers(withTest: Bool) -> [DriverOffer] {
+        let added = Set(facts.addedDrivers.filter { !$0.state.isOff }.map(\.file.fileName))
+        return (facts.driverOffers ?? []).filter { (withTest || $0.driver.level == .approved) && !added.contains($0.driver.file) }
+    }
+
     /// Parts that don't fully work, those with a driver to try first.
     func needs(withTest: Bool) -> [PartNeed] {
-        let added = Set(facts.addedDrivers.map(\.id))
         // a part that has one, on trial or for good, needs none. One that was left out doesn't count
         let served = Set(facts.addedDrivers.filter { !$0.state.isOff && $0.state != .leaving }.compactMap { self.part(for: $0.file)?.name })
+        let offers = offers(withTest: withTest)
         return limited.filter { $0.works != .off && !served.contains($0.name) }.map { part in
-            PartNeed(part: part, drivers: (facts.driverList?.drivers ?? []).filter { entry in
-                (withTest || entry.level == .approved) && !added.contains(entry.id) && part.hardwareID.map(entry.hardware.contains) == true
-            })
+            PartNeed(part: part, drivers: offers.filter { part.hardwareID.map($0.parts.contains) == true })
         }
         .sorted { !$0.drivers.isEmpty && $1.drivers.isEmpty }
     }
+    /// For this PC, but not for a part that is listed as needing one.
+    func otherOffers(withTest: Bool) -> [DriverOffer] {
+        let shown = Set(needs(withTest: withTest).flatMap(\.drivers).map(\.id))
+        return offers(withTest: withTest).filter { !shown.contains($0.id) }
+    }
+    /// Of those, the ones for a chip that has no row of its own and that macOS isn't using: it may need a driver.
+    func looseOffers(withTest: Bool) -> [DriverOffer] {
+        let known = facts.chipsInUse.union(parts.compactMap(\.hardwareID))
+        return otherOffers(withTest: withTest).filter { !$0.parts.isEmpty && $0.parts.isDisjoint(with: known) }
+    }
+    /// The rest: nothing they're for is waiting for a driver.
+    func spareOffers(withTest: Bool) -> [DriverOffer] {
+        let loose = Set(looseOffers(withTest: withTest).map(\.id))
+        return otherOffers(withTest: withTest).filter { !loose.contains($0.id) }
+    }
+    /// The switch is for what could be tried. Without a driver service, or with a silent one, nothing can.
+    var offersTestSwitch: Bool { facts.driverOffers != nil && !facts.noDriverService && !facts.driverServiceSilent }
     /// How many more there are with test drivers shown.
-    var testDriversForThisPC: Int { needs(withTest: true).flatMap(\.drivers).filter { $0.level == .test }.count }
+    var testDriversForThisPC: Int { offers(withTest: true).filter { $0.driver.level == .test }.count }
 
     /// The part of this PC a driver is for, for its icon.
     func part(for file: DriverFile) -> Part? {
@@ -246,11 +292,23 @@ extension PCModel {
         return parts.first { $0.hardwareID?.hasSuffix(":\(id)") == true }
     }
 
-    func look(at entry: DriverList.Entry, for part: Part) {
-        // only with a signed list behind it
-        guard can(.tryListed), driverOnTrial == nil else { return }
-        lookingAt = .found(DriverFile(name: entry.name, identifier: entry.id, version: entry.version, fileName: "", maker: entry.maker, bytes: 0,
-                                      verdict: .fits(part.model), listed: entry))
+    /// Somebody chose one of the offers: it is downloaded, and the driver service says what it is.
+    func look(at offer: DriverOffer) {
+        guard can(.tryListed), canAddDrivers, driverOnTrial == nil else { return }
+        switch lookingAt {
+        case .reading, .adding, .ready: return
+        default: break
+        }
+        go(.drivers)
+        lookingAt = .reading(offer.driver.name)
+        Task {
+            var file = await source.inspect(offer)
+            if file.listed != nil, file.usable {
+                // the release's rules put it on the page, so they say whether it fits, not what the file says about itself
+                file.verdict = parts.first { $0.hardwareID.map(offer.parts.contains) == true }.map { .fits($0.model) } ?? .forThisPC
+            }
+            found(file)
+        }
     }
 
     /// The one that is being tried, or waits for it. One at a time, so that it's clear which one caused trouble.
@@ -282,9 +340,37 @@ extension PCModel {
         lookingAt = .reading(url.lastPathComponent)
         Task {
             let file = await source.inspect(url)
-            // closed meanwhile
-            if case .reading = lookingAt { lookingAt = .found(file) }
+            found(file)
         }
+    }
+
+    /// How an added driver that is off is tried again: as the one the list has now, or from what was added. Either way
+    /// the person sees what it is and adds it themselves. None when a listed one isn't in the list.
+    func tryingAgain(_ driver: AddedDriver) -> (() -> Void)? {
+        guard canAddDrivers, driverOnTrial == nil, changingDriver == nil else { return nil }
+        if let offer = offers(withTest: true).first(where: { $0.driver.file == driver.file.fileName }) {
+            return can(.tryListed) ? { self.look(at: offer) } : nil
+        }
+        guard !driver.file.fromAnathema else { return nil }
+        return {
+            switch self.lookingAt {
+            case .reading, .adding, .ready: return
+            default: break
+            }
+            self.lookingAt = .reading(driver.file.name)
+            Task {
+                let file = await self.source.inspect(again: driver)
+                self.found(file)
+            }
+        }
+    }
+
+    /// What came of looking at a file or an offer.
+    private func found(_ file: DriverFile) {
+        // the page stops offering what can't be done now
+        if file.unanswered { facts.driverServiceSilent = true }
+        // closed meanwhile
+        if case .reading = lookingAt { lookingAt = .found(file) }
     }
 
     private var whyNothingCanBeAdded: String {
@@ -298,9 +384,11 @@ extension PCModel {
     func stopLooking() { if case .reading = lookingAt { source.stopLooking() } }
 
     func tryDriver(_ file: DriverFile) { if file.usable, driverOnTrial == nil { source.perform(.tryDriver(file), on: self) } }
-    func keepDriver(_ driver: AddedDriver) { source.perform(.keepDriver(driver), on: self) }
-    func removeDriver(_ driver: AddedDriver) { source.perform(.removeDriver(driver), on: self) }
+    func keepDriver(_ driver: AddedDriver) { if changingDriver == nil { source.perform(.keepDriver(driver), on: self) } }
+    func removeDriver(_ driver: AddedDriver) { if changingDriver == nil { source.perform(.removeDriver(driver), on: self) } }
+    func useAllDrivers() { if changingDriver == nil { source.perform(.useAllDrivers, on: self) } }
     func restartForDrivers() { source.perform(.restartForDrivers, on: self) }
+    func retryDrivers() { if canChangeDrivers, driverOnTrial == nil, changingDriver == nil, !facts.turnedOffDrivers.isEmpty { source.perform(.retryDrivers, on: self) } }
     func readDriverNotice() {
         guard let notice = facts.driverNotice else { return }
         source.perform(.readDriverNotice(notice.n), on: self)
@@ -319,4 +407,44 @@ enum LookingAt: Identifiable, Equatable {
     /// The service is at work: its step, and then what came of it.
     case adding(DriverFile, step: String), ready(DriverFile), failed(title: String, sentence: String, details: String)
     var id: String { "sheet" }
+}
+
+/// Drivers this start does without, because the PC didn't get as far as the desktop before.
+struct DriversLeftOut: Equatable {
+    var why: String
+    var drivers: [String]
+    /// Those that macOS stopped with twice in a row.
+    var off: [String] = []
+    var added: [String] = []
+    var back = false
+    /// Added drivers that turning on doesn't bring back.
+    var stayOff: [AddedDriver] = []
+
+    /// Some stay off until a person turns them on.
+    var stay: Bool { why == "stay" || !off.isEmpty }
+
+    /// This start has them all: the last one was without, and nobody was told then.
+    var over: Bool { why == "was" }
+
+    var title: String { over ? "All drivers are in use again" : why == "stay" || why == "twice" ? "Some drivers are off" : "This start is without some drivers" }
+
+    var about: String {
+        func listed(_ names: [String]) -> String { names.formatted(.list(type: .and).locale(Locale(identifier: "en_US"))) }
+        var what = listed(why == "stay" ? drivers : drivers.filter { !off.contains($0) })
+        if !added.isEmpty { what += ". It is also without \(added.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))), which you added" }
+        if back {
+            if stayOff.isEmpty { return "Restart, and all drivers are used again." }
+            let names = stayOff.map { "“\($0.file.name)”" }.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+            return "Restart, and the other drivers are used again. \(names), which you added, \(stayOff.count == 1 ? "stays" : "stay") off: this PC had trouble with \(stayOff.count == 1 ? "it" : "them")."
+        }
+        let more = off.isEmpty || why == "stay" ? "" : " The drivers for \(listed(off)) stay off until you turn them on."
+        if why == "twice" { return "macOS stopped more than once while it was starting, and the drivers for \(listed(off)) are the likely cause. They are off until you turn them on. Everything else is in use." }
+        let text = switch why {
+        case "once": "The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for \(what). The next restart uses them again. If that one goes wrong too, they stay off until you turn them on."
+        case "was": "The last start left some drivers out, because the one before it didn't get as far as the desktop, or the PC lost its power in it. If this start goes wrong too, they stay off until you turn them on."
+        case "stay": "Twice this PC didn't get as far as the desktop with all drivers, or it was turned off or lost its power before that. The drivers for \(what) are off until you turn them on."
+        default: "macOS stopped several times in a row while it was starting. This start leaves out the drivers for \(what). The next restart uses them again."
+        }
+        return text + more
+    }
 }

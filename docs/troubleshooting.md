@@ -2,7 +2,7 @@
 
 Find what your screen shows. In each list, try the first thing first.
 
-These pages are about the Anathema installer 0.1.3 (beta). The website has the same answers with pictures: [anathema.summyt.net/help](https://anathema.summyt.net/help/).
+These pages are about the Anathema installer 0.2.0 (beta). The website has the same answers with pictures: [anathema.summyt.net/help](https://anathema.summyt.net/help/).
 
 - [Making the USB drive](#making-the-usb-drive)
 - [While you install](#while-you-install)
@@ -58,13 +58,31 @@ The drive or space you chose has been erased at this point. Connect an Ethernet 
 4. Unplug all screens except one.
 5. Still there? Send us a photo of the screen and the names of your board and graphics card.
 
+### It hung or the screen stayed black, so I turned it off
+
+Hold the power button until the PC is off, then turn it on again. That start leaves the drivers Anathema adds out by itself: graphics, Wi-Fi, Bluetooth, sound, Ethernet and the ones you added. The drive, keyboard and mouse go on working. So this start has no internet, and the picture is plain.
+
+- Shut that start down or restart it as usual: the next one tries all drivers again. If you never saw the message in the start without them, because you didn't log in, the next start tells you afterwards: "All drivers are in use again".
+- If the start with all drivers fails a second time, they stay out until you say otherwise. Anathema says so after login. To turn them on again, open Anathema in Applications and click Turn On, or type `anathema-driver use-all` in Terminal. Then restart.
+- Did macOS stop with a panic twice in a row while it was starting, both times in the same driver Anathema adds? Then only that driver stays out, from the next start on, until you turn it on in the same way. Everything else is in use. After you turned it on, one failed start is only the first one again. The card reader and the USB 1 and USB 2 drivers never stay out: a keyboard or a disk may need them.
+- You turned the PC off twice before anybody used it? That looks the same as two failed starts. Nothing is lost: the message after login says which drivers are off, and Turn On brings them back.
+- Did the start without them fail too? Then they are not the cause, and all are used again.
+
+It takes one start as failed when nobody logged in, the login window wasn't up for five minutes, and the PC wasn't shut down, restarted or put to sleep in order. What it can't see: a screen that stays black while macOS thinks it shows a picture, if the PC stays on longer than five minutes or somebody logs in blind. Turn it off within five minutes then. A screen that is black after sleep doesn't count either.
+
+It also doesn't notice a graphics driver that brings the desktop down again and again if that begins after the start was taken as good, which can be 10 seconds after you log in. Then turn the PC off, turn it on again, and don't log in: hold the power button within five minutes of the login window coming up. The next start is without these drivers.
+
+In a start without the graphics drivers, 3D graphics (Metal) is off too, also if you had turned it on by hand with `anametal=`, `anaiop=` or `anvgpu3d=`. Maps and other programs that need it show no picture until the drivers are back. Your own boot arguments are not changed.
+
+A power cut within the first five minutes at the login window looks the same to it: the next start is without these drivers, the one after has them again.
+
 ### The PC restarts by itself
 
 1. Unplug all screens except one, then try again.
 2. Try once more. A crash during start has happened on a real PC where the next start was fine.
 3. Still restarting? Tell us what the screen said last. A phone video helps.
 
-PCs with low-power Pentium, Celeron and Atom processors most likely stop while macOS starts. 11th to 14th generation Intel processors have new start code in 0.1.3 that has not been tried on a real PC: tell us how yours does.
+PCs with low-power Pentium, Celeron and Atom processors stopped while macOS starts up to 0.1.4. 0.2.0 has new start code for them that has only been tried in virtual machines. Desktop Pentium and Celeron processors of the 4th to 10th generation have no AVX, which macOS 27 needs: the 0.2.0 installer refuses them before it changes anything, earlier versions installed and then started over and over. 11th to 14th generation Intel processors have new start code since 0.1.3. Users have reported the desktop on three 13th generation laptops; the 11th, 12th and 14th have only been tried in virtual machines: tell us how yours does.
 
 ## Which system starts
 
@@ -107,6 +125,7 @@ It asks instead of guessing. Choose your system.
 - **"This PC does not restart into the other system by itself."** Choose the entry that ends in "started from here", or use the PC's boot menu. You also see this after eight starts in a row within a few minutes, for example during Windows updates. Then nothing is wrong. With Windows and BitLocker, "started from here" may ask for your recovery key.
 - **A drive could not be read, or holds an older kind of system.** Start that system from the PC's boot menu.
 - **Your other system was not found.** Take other USB drives out, then look for it in the PC's boot menu.
+- **"A drive in this PC could not be read."** The drive of the system you start first gives errors. The menu waits, so that macOS does not take its place by itself. macOS starts with Enter. Check the drive's cable, and save what is on it while you can.
 - Some systems start only from a drive's standard start-up file and have no entry of their own. With such a system the menu waits at each start, unless you chose macOS first.
 
 ## At the login window
@@ -138,9 +157,11 @@ Choose "Not Now". On a PC without a graphics driver the picture freezes if you t
 
 Already frozen? Hold the power button to turn the PC off. Start it again, then press "Turn Off" in the bar at the top of Safari.
 
-### The screen stays black after the screen saver
+### The screen turns black after some minutes
 
-Restart the PC. Keep the black screen saver on a PC without a graphics driver.
+That is "Hello", the screen saver of an installation made before 0.2.0. It stays black on a PC without a graphics driver and on AMD Radeon. Press a key and type your password. To see something instead, choose "Computer Name" as the screen saver in System Settings. New installations have it already.
+
+Still black after a key? Restart the PC. Without a graphics driver do not choose one of the video screen savers.
 
 ### A black bar stays on the desktop
 
@@ -152,7 +173,7 @@ Widgets don't show up yet on a PC without a graphics driver.
 
 ### Animations are slow
 
-Graphics are not accelerated on most PCs. Only one screen works on PCs without a graphics driver.
+Graphics are not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a driver, and the installer brings the firmware they need. If the Anathema app shows **Finish Setting Up**, choose it and follow it, then restart. The Intel HD 4600 of 4th generation desktop processors has a new driver as well, and it needs nothing more. Only one screen works on PCs without a graphics driver.
 
 ### You unplugged a USB keyboard or mouse
 
@@ -174,8 +195,8 @@ Choose your time zone in System Settings, under General, then Date & Time.
 
 ### There is no network
 
-1. Use an Ethernet cable. Built-in Wi-Fi works with [some cards](hardware.md#wi-fi-cards) only, and only if you agreed to the maker's license during the installation.
-2. No network with a cable either? Realtek 2.5 Gbit Ethernet (RTL8125) has a new driver in 0.1.3. We have seen it work on one real PC, at 1 Gbit. If yours doesn't work, use another network adapter and tell us.
+1. Use an Ethernet cable if you can. Built-in Wi-Fi is new and slow; earlier builds of the drivers have joined networks on real PCs, this one has not run on one. The firmware it needs comes with the installer. If you added the card later, open the Anathema app and choose **Finish Setting Up**; that works without internet. See [which cards have a driver](hardware.md#wi-fi).
+2. No network with a cable either? Realtek 2.5 Gbit Ethernet (RTL8125) has a driver since 0.1.3. We have seen it work on one real PC, at 1 Gbit. If yours doesn't work, use another network adapter and tell us.
 
 ### There is no sound
 
@@ -183,7 +204,7 @@ Sound has been confirmed on only a few PCs so far. The installer may say that so
 
 ### Some apps close as soon as you open them
 
-Screenshots don't work yet, and some of Apple's apps close at once, for example Weather, Shortcuts and Podcasts. Maps opens, but its map area stays blank without graphics acceleration. Some of Apple's app extensions may still not work. Extensions of apps you add yourself don't work yet.
+Some of Apple's apps close at once, for example Weather, Shortcuts and Podcasts. Maps opens, but its map area stays blank without graphics acceleration. Some of Apple's app extensions may still not work. Extensions of apps you add yourself don't work yet.
 
 ### "About This Mac" shows an unknown chip
 

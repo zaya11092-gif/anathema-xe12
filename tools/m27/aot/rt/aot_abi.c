@@ -12,6 +12,7 @@ void aot_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 enum { K_VOID, K_INT, K_FLOAT, K_DOUBLE, K_STRUCT, K_VEC /* a 16-byte vector; as a leaf 8 bytes too */ };
 
@@ -325,6 +326,22 @@ static int packed_stack(const asig *s) {
     return 0;
 }
 
+int aot_sig_entry(const char *enc, int colons) {
+    asig s;
+    if (!enc || !*enc || parse_sig(enc, &s) != 0 || s.nargs < 2 /* self, _cmd */) return -1;
+    int gp = 0, fp = 0, same = is_simple(&s.ret) && s.ret.size <= 8;
+    for (int i = 0; i < s.nargs; i++) {
+        const aty *t = &s.args[i];
+        same &= is_simple(t) && t->size <= 8;
+        if (is_fp(t)) fp++;
+        else gp++;
+    }
+    /* "v@:" for a method that has arguments is common, and does no harm as long as they are handed over as they come. A
+     * typed entry passes on what the types name and no more. */
+    if (same && gp <= 6 && fp <= 8) return 0;
+    return s.nargs < 2 + colons ? -1 : 1;
+}
+
 /* ---------- arm side ---------- */
 
 typedef struct armcur {
@@ -538,6 +555,11 @@ static int ret_in_memory(const aty *t) {
     return t->kind == K_STRUCT && x86_classes(t, cls) == 0;
 }
 
+int aot_sig_memory(const char *enc) {
+    asig s;
+    return parse_sig(enc, &s) != 0 ? -1 : ret_in_memory(&s.ret);
+}
+
 /* The x86 stack words a call may have. SIUserCtxCreate passes a 1104-byte struct by value: 147 with its other arguments. */
 #define XSTK 512
 
@@ -722,8 +744,13 @@ static int scanf_kinds(const char *f, char *kinds, int max) {
 /* Format flavors (bridge.rs FMT_FAMILY, aot_call_fmt's objc_fmt): */
 enum { F_C, F_CF, F_COREUTILS, F_XPC, F_SCANF, F_WPRINTF, F_WSCANF };
 
+/* asked for in the middle of a call, the first time: dlsym can allocate */
 static void *rt_sym(const char *name) {
+    cpu_t *c = aot_cpu();
+    aot_args k;
+    aot_args_keep(&k, c);
     void *p = dlsym(RTLD_DEFAULT, name);
+    aot_args_back(&k, c);
     return p;
 }
 
@@ -800,7 +827,7 @@ void aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl) {
 /* The argument kinds a format string asks for, 0 if there is none. objc_fmt: 0 a C format, 1 an NSString/CFString,
  * 2 a CoreUtils C format, 3 an XPC one, 4 a scanf format, 5 a wchar_t printf one, 6 a wchar_t scanf one (F_*).
  * kinds holds 64. */
-static int fmt_args(const char *fs, u32 objc_fmt, char *kinds) {
+static int read_fmt(const char *fs, u32 objc_fmt, char *kinds) {
     char tmp[4096], *heap = NULL;
     if ((objc_fmt == F_WPRINTF || objc_fmt == F_WSCANF) && fs) {
         /* a wchar_t format: the conversions are all ASCII, anything else can stand as '?' */
@@ -837,6 +864,16 @@ static int fmt_args(const char *fs, u32 objc_fmt, char *kinds) {
     /* CoreUtils extensions can take several arguments each (%H: pointer, length, limit). Extra trailing integer
      * words are harmless, missing ones are not. */
     for (int i = 0; cu && fs && i < 8; i++) kinds[n++] = 'i';
+    return n;
+}
+/* The same with the arguments of the call kept: a string object can be of a class of the program, a wide format may need
+ * memory, and free(NULL), which every other format ends with, is a call of the program's free too. */
+static int fmt_args(const char *fs, u32 objc_fmt, char *kinds) {
+    cpu_t *c = aot_cpu();
+    aot_args k;
+    aot_args_keep(&k, c);
+    int n = read_fmt(fs, objc_fmt, kinds);
+    aot_args_back(&k, c);
     return n;
 }
 
@@ -985,13 +1022,6 @@ float aot_nexttowardf(float x, double y) {
 /* ---------- Objective-C messages ---------- */
 
 typedef struct objc_super_s { u64 receiver, cls; } objc_super_s;
-
-typedef struct tentry {
-    void (*fn)(cpu_t *, u32);
-    u64 entry;
-    const char *enc;
-    asig *sig;
-} tentry;
 
 enum { P_GENERIC, P_TYPED, P_VAINT, P_VAFMT, P_VACFMT, P_RETEXT, P_TAKESVA, P_MAYFMT, P_GETIMP, P_VARIADIC, P_VATWIN };
 typedef struct plan {
@@ -1223,7 +1253,7 @@ static plan *make_plan(u64 self, u64 cls, u64 sel, void *m, u64 imp) {
         if (!simple) p->kind = P_TYPED;
         else if (packed_stack(&p->sig)) {
             p->kind = P_TYPED;
-            if (getenv("M27AOT_PLANLOG")) aot_err("m27aot: packed plan %s %s\n", sn ? sn : "?", enc);
+            if (aot_env("M27AOT_PLANLOG")) aot_err("m27aot: packed plan %s %s\n", sn ? sn : "?", enc);
         }
         else if (p->sig.ret.kind == K_INT && p->sig.ret.size < 4) p->kind = P_RETEXT;
         if (simple && sn && p->kind != P_TYPED) maybe_fmt(p, sn, enc);
@@ -1267,19 +1297,20 @@ static impent *imp_find(u64 imp) {
     return NULL;
 }
 
-/* The IMP in x0, just returned by its getter. Finding its method can run arm code of this image (+resolveInstanceMethod:)
- * on this cpu_t: x0 is put back. */
-static void imp_note(cpu_t *c, u64 cls, u64 sel, void *m) {
-    u64 imp = c->x[0];
+/* Set by aot_addm.c, when that is linked in: native code is given a typed entry for a method that needs one, and the
+ * program gets its own address back. */
+__attribute__((weak, visibility("hidden"))) void *(*aot_addm_give)(cpu_t *c, u32 how);
+__attribute__((weak, visibility("hidden"))) u64 (*aot_addm_orig)(u64 imp);
+
+static void imp_known(u64 imp, u64 cls, u64 sel, void *m) {
     /* the forwarder stands for methods of every type */
     static u64 fwd;
     if (!__atomic_load_n(&fwd, __ATOMIC_RELAXED)) {
-        u64 f = (u64)dlsym(RTLD_DEFAULT, "_objc_msgForward");
+        u64 f = (u64)rt_sym("_objc_msgForward");
         __atomic_store_n(&fwd, f ? f : 1, __ATOMIC_RELAXED);
     }
     if (!imp || !sel || imp == __atomic_load_n(&fwd, __ATOMIC_RELAXED) || aot_is_entry(imp)) return;
     plan *p = make_plan(0, cls, sel, m, imp); /* m may have new code by now */
-    c->x[0] = imp;
     pthread_mutex_lock(&plan_lock);
     impent *e = imp_find(imp);
     if (e) __atomic_store_n(&e->p, p, __ATOMIC_RELEASE); /* a freed block trampoline comes back for another method */
@@ -1290,10 +1321,26 @@ static void imp_note(cpu_t *c, u64 cls, u64 sel, void *m) {
     }
     pthread_mutex_unlock(&plan_lock);
 }
+/* The IMP in x0, just returned by its getter. Finding its method can run arm code of this image (+resolveInstanceMethod:,
+ * a malloc of the program's own) on this cpu_t: x0 is put back last. */
+static void imp_note(cpu_t *c, u64 cls, u64 sel, void *m) {
+    u64 imp = aot_addm_orig ? aot_addm_orig(c->x[0]) : c->x[0];
+    imp_known(imp, cls, sel, m);
+    c->x[0] = imp;
+}
 
 /* The imports that give a program an IMP. how: 0 class_getMethodImplementation(cls, sel), 1 method_getImplementation(m),
- * 2 method_setImplementation(m, imp) and 3 class_replaceMethod(cls, sel, imp, types), which return the former one. */
+ * 2 method_setImplementation(m, imp) and 3 class_replaceMethod(cls, sel, imp, types), which return the former one.
+ * And those that only take IMPs: 4 class_addMethod(cls, sel, imp, types), 5 class_addMethodsBulk(cls, sels, imps, types, n,
+ * failed) and 6 class_replaceMethodsBulk(cls, sels, imps, types, n). */
 void aot_get_imp(cpu_t *c, u64 target, u32 how) {
+    void *copy = how >= IMP_SET && aot_addm_give ? aot_addm_give(c, how) : NULL;
+    if (how >= IMP_ADD) {
+        aot_call_generic(c, target);
+        if (how == IMP_ADD) c->x[0] = (u8)c->x[0]; /* a bool: only al counts */
+        aot_kept_free(c, copy);
+        return;
+    }
     u64 cls = c->x[0], sel = c->x[1];
     void *m = NULL;
     if (how == 1 || how == 2) {
@@ -1378,10 +1425,8 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup) {
     u64 blk = 0;
     /* The lookup can run +initialize or +resolveInstanceMethod:, arm code of this image that comes back
      * in through aot_enter on this cpu_t and leaves x0..x18 and v0..v7 as it likes: keep the arguments. */
-    u64 sx[9];
-    v128 sv[8];
-    memcpy(sx, c->x, sizeof sx);
-    memcpy(sv, c->v, sizeof sv);
+    aot_args k;
+    aot_args_keep(&k, c);
     int own = 0;
     if (getimp) {
         u64 imp = getimp(cls, c->x[1]);
@@ -1394,12 +1439,11 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup) {
             }
         }
     }
-    /* sx: the lookup may have run a class's +initialize here, and x1 is what that left */
-        plan *p = own ? NULL : get_plan(sup ? 0 : self, cls, sx[1]);
-    memcpy(c->x, sx, sizeof sx);
-    memcpy(c->v, sv, sizeof sv);
+    /* k: the lookup may have run a class's +initialize here, and x1 is what that left */
+    plan *p = own ? NULL : get_plan(sup ? 0 : self, cls, k.x[1]);
+    aot_args_back(&k, c);
     static int trace = -1;
-    if (trace < 0) trace = getenv("AOT_TRACE") != NULL;
+    if (trace < 0) trace = aot_env("AOT_TRACE") != NULL;
     if (trace) {
         static const char *(*selname)(u64);
         static const char *(*clsname)(u64);
@@ -1551,7 +1595,7 @@ void aot_call_csig(cpu_t *c, u64 target, csig_cache *cc) {
     }
     asig *s = __atomic_load_n(&cc->sig, __ATOMIC_ACQUIRE);
     if (!s) {
-        s = calloc(1, sizeof *s);
+        s = aot_kept_calloc(c, 1, sizeof *s);
         const char *e = cc->enc + (cc->enc[0] == '>');
         if (parse_sig(e, s) != 0) {
             aot_err("m27aot: bad C signature %s\n", cc->enc);
@@ -1701,9 +1745,25 @@ void aot_enter_typed_c(eframe *f) {
  * a long message name read as a short string of pointer bytes, a nil key, an uncaught exception; KNOWN-ISSUES C3). */
 typedef struct { u64 w[3], arm; } aot_xstr;
 
-static int aot_peek(u64 a, void *buf, u64 n) {
+int aot_peek(u64 a, void *buf, u64 n) {
     mach_vm_size_t got = 0;
     return mach_vm_read_overwrite(mach_task_self(), a, n, (mach_vm_address_t)buf, &got) == KERN_SUCCESS && got == n;
+}
+/* Is x0 a block and target the function it is called by? 1 if that returns a struct in memory (by the block's signature; also
+ * without one), 0 if it does not, -1 if this is no such block. */
+int aot_block_sret(u64 x0, u64 target) {
+    static u64 isa[3];
+    if (!__atomic_load_n(&isa[2], __ATOMIC_ACQUIRE)) {
+        static const char *const n[3] = { "_NSConcreteStackBlock", "_NSConcreteMallocBlock", "_NSConcreteGlobalBlock" };
+        for (int i = 0; i < 3; i++) __atomic_store_n(&isa[i], (u64)rt_sym(n[i]), __ATOMIC_RELEASE);
+    }
+    u64 b[4], sig; /* Block_layout: isa, flags and reserved, invoke, descriptor */
+    if (x0 < 0x1000 || (x0 & 7) || !aot_peek(x0, b, 32) || b[2] != target || !b[0]) return -1;
+    if (b[0] != isa[0] && b[0] != isa[1] && b[0] != isa[2]) return -1;
+    if (!(b[1] & 1u << 30) || !aot_peek(b[3] + (b[1] & 1u << 25 ? 32 : 16), &sig, 8) || !sig) return 1;
+    aty ret;
+    parse_type((const char *)sig, &ret);
+    return ty_unusable(&ret) || ret_in_memory(&ret);
 }
 /* What is at p, read without faulting (a register the bridge only guesses at may hold anything), copied to w:
  * 0 no alternate-layout string, 1 an empty one (zeroed memory looks like that too), 2 a string with characters and
@@ -1822,6 +1882,31 @@ static int jit_entitlement(u64 name) {
                  !strcmp(s, "dynamic-codesigning"));
 }
 
+/* A mapping the system placed starts at a multiple of 16 KB on arm64 and of 4 KB on x86_64. Programs have the 16 KB
+ * compiled in: Chromium's allocator maps size + alignment - 1 rounded down to 16 KB, cuts the ends off to align it, and
+ * traps when that leaves too little. So a mapping (a[0..5] = mmap's arguments) that `got` put in between is made again
+ * inside a reservation with room to align; where that fails, the program keeps the first one. */
+static u64 mmap_16k(u64 got, const u64 *a) {
+    enum { BIG = 0x4000, MAP_JIT_ = 0x800 };
+    if (got == (u64)MAP_FAILED || !(got & (BIG - 1)) || (a[3] & (MAP_FIXED | MAP_JIT_))) return got;
+    int err = errno, prot = (int)a[2], flags = (int)a[3], fd = (int)a[4];
+    u64 len = (a[1] + 0xfff) & ~0xfffull, room = len + BIG;
+    u64 r = (u64)mmap((void *)a[0], room, PROT_NONE, MAP_PRIVATE | MAP_ANON, flags & MAP_ANON ? fd : -1, 0); /* fd: the tag */
+    if (r != (u64)MAP_FAILED) {
+        u64 at = (r + BIG - 1) & ~(u64)(BIG - 1);
+        if (mmap((void *)at, a[1], prot, flags | MAP_FIXED, fd, (off_t)a[5]) != MAP_FAILED) {
+            if (at != r) munmap((void *)r, at - r);
+            munmap((void *)(at + len), r + room - at - len);
+            munmap((void *)got, len);
+            got = at;
+        } else {
+            munmap((void *)r, room);
+        }
+    }
+    errno = err;
+    return got;
+}
+
 /* how: 0 mmap (prot x2, flags x3), 1 mprotect (prot x2), 2 vm_protect / mach_vm_protect (new protection x4),
  * 3 pthread_jit_write_protect_supported_np, 4 SecTaskCopyValueForEntitlement (name x1). */
 void aot_jit_call(cpu_t *c, u64 target, u32 how) {
@@ -1833,7 +1918,13 @@ void aot_jit_call(cpu_t *c, u64 target, u32 how) {
                 c->x[0] = ~0ull; /* MAP_FAILED */
                 return;
             }
-            break;
+            {
+                u64 a[6];
+                memcpy(a, c->x, sizeof a);
+                aot_call_generic(c, target);
+                c->x[0] = mmap_16k(c->x[0], a);
+            }
+            return;
         case 1:
             if ((c->x[2] & PROT_EXEC_) && !aot_jit_ok("mprotect PROT_EXEC")) {
                 errno = EACCES;
@@ -1908,7 +1999,7 @@ void aot_ssl_cipher(cpu_t *c, u64 target, u32 how) {
         uint16_t *arm = (uint16_t *)c->x[1];
         size_t *np = (size_t *)c->x[2];
         size_t cap = np ? *np : 0;
-        uint32_t *w = arm && cap ? calloc(cap, sizeof *w) : NULL;
+        uint32_t *w = arm && cap ? aot_kept_calloc(c, cap, sizeof *w) : NULL;
         if (arm && cap && !w) {
             c->x[0] = (u64)(int64_t)-108; /* memFullErr */
             return;
@@ -1921,12 +2012,12 @@ void aot_ssl_cipher(cpu_t *c, u64 target, u32 how) {
             if (!CEXC(c))
                 for (size_t i = 0; i < n; i++)
                     arm[i] = (uint16_t)w[i];
-            free(w);
+            aot_kept_free(c, w);
         }
     } else if (how == 1) {
         const uint16_t *arm = (const uint16_t *)c->x[1];
         size_t n = c->x[2];
-        uint32_t *w = arm && n ? calloc(n, sizeof *w) : NULL;
+        uint32_t *w = arm && n ? aot_kept_calloc(c, n, sizeof *w) : NULL;
         if (arm && n && !w) {
             c->x[0] = (u64)(int64_t)-108;
             return;
@@ -1936,7 +2027,7 @@ void aot_ssl_cipher(cpu_t *c, u64 target, u32 how) {
         if (w)
             c->x[1] = (u64)w;
         aot_call_generic(c, target);
-        free(w);
+        aot_kept_free(c, w);
     } else {
         uint16_t *arm = (uint16_t *)c->x[1];
         uint32_t v = 0;
@@ -2147,24 +2238,24 @@ void aot_gss(cpu_t *c, u64 target, u64 args) {
         if (!k || !(old[i] = *slot[i])) continue;
         const u8 *p = (const u8 *)old[i];
         if (k == GSS_OID_IN) {
-            if ((tmp[i] = malloc(12))) gss_pack(tmp[i], gss_read(p));
+            if ((tmp[i] = aot_kept_malloc(c, 12))) gss_pack(tmp[i], gss_read(p));
         } else if (k == GSS_SET_IN) {
             const gss_set *s = (const gss_set *)p;
-            u8 *t = tmp[i] = malloc(16 + 12 * s->count);
+            u8 *t = tmp[i] = aot_kept_malloc(c, 16 + 12 * s->count);
             if (!t) continue;
             u64 el = (u64)t + 16;
             memcpy(t, &s->count, 8);
             memcpy(t + 8, &el, 8);
             for (u64 n = 0; n < s->count; n++) gss_pack(t + 16 + 12 * n, s->el[n]);
         } else if (k == GSS_CB_IN) { /* {u32, buffer, u32, buffer, buffer} */
-            u8 *t = tmp[i] = malloc(56);
+            u8 *t = tmp[i] = aot_kept_malloc(c, 56);
             if (!t) continue;
             memcpy(t, p, 4);
             memcpy(t + 4, p + 8, 20);
             memcpy(t + 24, p + 32, 32);
         } else if (k == GSS_IOV) {
             u32 n = (u32)(i < 7 ? c->x[i + 1] : *(u64 *)c->sp);
-            u8 *t = tmp[i] = malloc(20 * (u64)n + 1);
+            u8 *t = tmp[i] = aot_kept_malloc(c, 20 * (u64)n + 1);
             for (u32 j = 0; t && j < n; j++) memcpy(t + 20 * j, p + 24 * j, 4), memcpy(t + 20 * j + 4, p + 24 * j + 8, 16);
         } else {
             *slot[i] = (u64)&out[i];
@@ -2177,6 +2268,8 @@ void aot_gss(cpu_t *c, u64 target, u64 args) {
     for (int i = 0; i < 15; i++)
         if ((args >> 4 * i & 15) == GSS_IOV) niov[i] = (u32)*slot[i + 1];
     aot_call_generic(c, target);
+    aot_args r;
+    aot_args_keep(&r, c); /* the results, over what the loop allocates and frees */
     for (int i = 0; i < 16; i++) {
         u32 k = args >> 4 * i & 15;
         if (!k || !old[i]) continue;
@@ -2204,6 +2297,7 @@ void aot_gss(cpu_t *c, u64 target, u64 args) {
         }
         free(tmp[i]);
     }
+    aot_args_back(&r, c);
 }
 
 /* gss_create_empty_oid_set (0), gss_add_oid_set_member (1), gss_test_oid_set_member (2), gss_release_oid_set (3) */
@@ -2230,6 +2324,101 @@ void aot_gss_set(cpu_t *c, u64 target, u32 how) {
     }
     if (minor) *minor = bad ? ENOMEM : 0;
     c->x[0] = bad ? 13u << 16 : 0; /* GSS_S_FAILURE */
+}
+
+/* ---- CoreMedia class tables ----
+ * CMBaseVTable is {reserved, CMBaseClass *, the derived class's own pointers...}. CMBaseClass is pack(4) and starts with a
+ * CMBaseClassVersion, which the SDK (CMBase.h) makes 4 bytes on x86_64 and 8 on arm64: derivedStorageSize and the method
+ * pointers behind it lie 4 bytes further on arm64 (layout: WebKit's CMBaseObjectSPI.h). Read with the wrong one, a method
+ * is two halves of two pointers: AirPlayUIAgent called 0x7ff8 at every restart. So the program gets a table of its own layout
+ * for a native class, CoreMedia one of its own for the program's class, and each side gets its own table back. Tables stay
+ * for the process: objects point to them. A derived class (`unsigned long version` in MediaToolbox's) is the same on both. */
+#define CM_WORDS 16 /* of the vtable: its length isn't known, the known ones have 3 or 4 */
+#define CM_EQ 32
+typedef struct cm_tab {
+    struct cm_tab *next;
+    u64 src, nv; /* the table this was made from */
+    int arm;     /* that one is the program's */
+    u64 v[CM_WORDS], made[CM_WORDS];
+    u8 c[80], cls[80] __attribute__((aligned(16)));
+} cm_tab;
+static cm_tab *cm_tabs;
+static pthread_mutex_t cm_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* `equal` returns a Boolean: x86 sets al only, arm64 callers read all of w0 */
+static u64 cm_eq[CM_EQ];
+#define CM_EQ1(n) static u64 cm_eq##n(u64 a, u64 b) { return ((u8 (*)(u64, u64))cm_eq[n])(a, b); }
+#define CM_EQ8(X, d) X(d##0) X(d##1) X(d##2) X(d##3) X(d##4) X(d##5) X(d##6) X(d##7)
+#define CM_EQALL(X) CM_EQ8(X, ) CM_EQ8(X, 1) CM_EQ8(X, 2) X(8) X(9) X(18) X(19) X(28) X(29) X(30) X(31)
+CM_EQALL(CM_EQ1)
+#define CM_EQP(n) [n] = cm_eq##n,
+static u64 (*const cm_eqf[CM_EQ])(u64, u64) = { CM_EQALL(CM_EQP) };
+
+/* `equal` for the other side; under cm_mu */
+static u64 cm_equal(u64 f, int arm) {
+    if (!f) return 0;
+    for (int i = 0; i < CM_EQ; i++) {
+        if ((u64)cm_eqf[i] == f) return arm ? cm_eq[i] : f;
+        if (!arm && (!cm_eq[i] || cm_eq[i] == f)) {
+            cm_eq[i] = f;
+            return (u64)cm_eqf[i];
+        }
+    }
+    return f;
+}
+static int cm_same(const cm_tab *t) {
+    const u64 *v = (const u64 *)t->src;
+    return v[0] == t->v[0] && v[1] == t->v[1] && !memcmp((const void *)v[1], t->c, t->arm ? 64 : 60); /* up to setProperty: every version has it */
+}
+static u64 cm_find(u64 v, int arm) {
+    for (cm_tab *t = __atomic_load_n(&cm_tabs, __ATOMIC_ACQUIRE); t; t = t->next) {
+        if (t->arm == arm && t->src == v && cm_same(t)) return (u64)t->made;
+        if (t->arm != arm && (u64)t->made == v) return t->src;
+    }
+    return 0;
+}
+/* The table for the other side of vtable v, which is the program's (arm) or a native one. */
+static u64 cm_other(cpu_t *c, u64 v, int arm) {
+    u64 r;
+    if (!v || !((const u64 *)v)[1]) return v;
+    if ((r = cm_find(v, arm))) return r;
+    cm_tab *t = aot_kept_calloc(c, 1, sizeof *t);
+    if (!t) abort();
+    t->src = v;
+    t->arm = arm;
+    if (aot_peek(v, t->v, sizeof t->v)) t->nv = CM_WORDS;
+    else while (t->nv < CM_WORDS && aot_peek(v + 8 * t->nv, &t->v[t->nv], 8)) t->nv++;
+    memcpy(t->made, t->v, sizeof t->made);
+    u64 cls = t->v[1], from = arm ? 8 : 4, to = 12 - from;
+    if (!aot_peek(cls, t->c, from + 72)) memcpy(t->c, (const void *)cls, from + 56); /* version 1 ends with setProperty */
+    memcpy(t->cls, t->c, 4);
+    memcpy(t->cls + to, t->c + from, 72);
+    t->made[1] = (u64)t->cls;
+    pthread_mutex_lock(&cm_mu);
+    if ((r = cm_find(v, arm))) {
+        pthread_mutex_unlock(&cm_mu);
+        aot_kept_free(c, t);
+        return r;
+    }
+    u64 eq;
+    memcpy(&eq, t->cls + to + 8, 8);
+    eq = cm_equal(eq, arm);
+    memcpy(t->cls + to + 8, &eq, 8);
+    t->next = cm_tabs;
+    __atomic_store_n(&cm_tabs, t, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&cm_mu);
+    return (u64)t->made;
+}
+
+/* CMBaseObjectGetVTable (0), CMDerivedObjectCreate(allocator, vtable, class id, &object) (1) */
+void aot_cm_class(cpu_t *c, u64 target, u32 how) {
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
+    if (how == 1) c->x[1] = cm_other(c, c->x[1], 1);
+    aot_call_generic(c, target);
+    if (how == 0) c->x[0] = cm_other(c, c->x[0], 0);
 }
 
 /* ---- CoreMIDI packet lists ----
@@ -2272,7 +2461,7 @@ static void midi_add(cpu_t *c, u64 target) {
     u64 size = c->x[1], n = c->x[4];
     u32 num = midi_num(list), one = num ? 1 : 0;
     size_t cl = num ? 10 + midi_len(cur) : 0, cap = 4 + cl + 2 * (10 + n) + 256;
-    u8 *x = calloc(1, cap);
+    u8 *x = aot_kept_calloc(c, 1, cap);
     c->x[0] = 0;
     if (!x) return;
     memcpy(x, &one, 4);
@@ -2297,7 +2486,7 @@ static void midi_add(cpu_t *c, u64 target) {
             c->x[0] = (u64)ret;
         }
     }
-    free(x);
+    aot_kept_free(c, x);
 }
 
 /* A MIDIReadProc or MIDIReadBlock of arm code gets the list x86 CoreMIDI made: hand it an arm-spaced copy. */
@@ -2346,10 +2535,13 @@ void aot_midi(cpu_t *c, u64 target, u32 how) {
     case 0:
     case 1: {
         u32 k = how == 0 ? 2 : 1;
-        u8 *x = c->x[k] ? midi_copy((const u8 *)c->x[k], 1) : NULL;
+        aot_args a;
+        aot_args_keep(&a, c);
+        u8 *x = a.x[k] ? midi_copy((const u8 *)a.x[k], 1) : NULL;
+        aot_args_back(&a, c);
         if (x) c->x[k] = (u64)x;
         aot_call_generic(c, target);
-        free(x);
+        aot_kept_free(c, x);
         return;
     }
     case 2:
@@ -2358,7 +2550,7 @@ void aot_midi(cpu_t *c, u64 target, u32 how) {
     case 3:
     case 4:
         if (c->x[2]) {
-            midiwrap *m = malloc(sizeof *m); /* lives as long as the port, which is the life of the client */
+            midiwrap *m = aot_kept_malloc(c, sizeof *m); /* lives as long as the port, which is the life of the client */
             if (m) {
                 m->proc = (void (*)(const void *, void *, void *))c->x[2];
                 m->refcon = (void *)c->x[3];
@@ -2370,19 +2562,233 @@ void aot_midi(cpu_t *c, u64 target, u32 how) {
         return;
     default:
         if (c->x[3]) {
+            aot_args a;
+            aot_args_keep(&a, c); /* the copy allocates too */
             midiblk *b = calloc(1, sizeof *b);
             if (b) {
                 b->isa = _NSConcreteGlobalBlock;
                 b->flags = 1 << 28; /* BLOCK_IS_GLOBAL: copies and releases leave it be */
                 b->invoke = midiblk_invoke;
                 b->desc = &midiblk_desc;
-                b->arm = (u64)_Block_copy((const void *)c->x[3]);
-                c->x[3] = (u64)b;
+                b->arm = (u64)_Block_copy((const void *)a.x[3]);
+                a.x[3] = (u64)b;
             }
+            aot_args_back(&a, c);
         }
         aot_call_generic(c, target);
         return;
     }
+}
+
+/* ---- Swift extra inhabitants of a reference ----
+ * Swift stores the empty cases of an Optional around a reference (K??, [T]??, String??, an enum's cases without
+ * payload) as impossible pointer values. #k is k on arm64 and k << 1 on x86_64, which keeps the low bit for Objective-C
+ * tagged pointers (SwiftShims System.h: no reserved low bits on arm64, one on x86_64; both start pointers at 4 GB and
+ * cap the count at INT_MAX). #0 is 0 on both, so a plain T? agrees; #1 and up do not. */
+#define XI_COUNT 0x7fffffffu
+#define XI_LEAST 0x100000000ull
+
+static inline u64 xi_to_x86(u64 v) { return v && v < XI_COUNT ? v << 1 : v; }
+static inline u64 xi_to_arm(u64 v) { return v && v < XI_LEAST && !(v & 1) ? v >> 1 : v; }
+
+static void xi_class_witnesses(u64 md);
+
+/* nil of a Data? (and of a Data??) in its second word; see swiftxi.rs */
+static inline u64 xi_data_to_x86(u64 v) { return v == 0xf000000000000000ull || v == 0xb000000000000000ull ? v | 0x0f00000000000000ull : v; }
+static inline u64 xi_data_to_arm(u64 v) { return v == 0xff00000000000000ull || v == 0xbf00000000000000ull ? v & ~0x0f00000000000000ull : v; }
+
+/* An async function goes back by jumping to the continuation in its context, which the caller has put there. While such a call
+ * is on its way, async_back stands in that place and the real continuation waits here, found by the context's address. */
+typedef struct waiting { struct waiting *next; u64 ctx, back; void (*fn)(void *, u64 *); void *arg; } waiting;
+static waiting *all_waiting[256];
+static pthread_mutex_t waiting_lock = PTHREAD_MUTEX_INITIALIZER;
+static waiting *take_waiting(u64 ctx) { /* with the lock held */
+    for (waiting **p = &all_waiting[(ctx >> 4 ^ ctx >> 12) & 255], *w; (w = *p); p = &w->next)
+        if (w->ctx == ctx) {
+            *p = w->next;
+            return w;
+        }
+    return NULL;
+}
+__attribute__((visibility("hidden"), used)) u64 aot_async_back_c(u64 *regs, u64 ctx) {
+    pthread_mutex_lock(&waiting_lock);
+    waiting *w = take_waiting(ctx);
+    pthread_mutex_unlock(&waiting_lock);
+    if (!w) abort();
+    u64 back = w->back;
+    w->fn(w->arg, regs);
+    free(w);
+    return back;
+}
+#ifdef __APPLE__
+#define AOT_CSYM(n) "_" #n
+#else
+#define AOT_CSYM(n) #n
+#endif
+/* swifttailcc: the context is in r14 */
+__attribute__((naked)) static void async_back(void) {
+    __asm__("pushq %rbp\n movq %rsp, %rbp\n subq $208, %rsp\n"
+            "movq %rdi, (%rsp)\n movq %rsi, 8(%rsp)\n movq %rdx, 16(%rsp)\n movq %rcx, 24(%rsp)\n movq %r8, 32(%rsp)\n movq %r9, 40(%rsp)\n"
+            "movq %rax, 48(%rsp)\n movq %r13, 56(%rsp)\n movq %r14, 192(%rsp)\n"
+            "movups %xmm0, 64(%rsp)\n movups %xmm1, 80(%rsp)\n movups %xmm2, 96(%rsp)\n movups %xmm3, 112(%rsp)\n"
+            "movups %xmm4, 128(%rsp)\n movups %xmm5, 144(%rsp)\n movups %xmm6, 160(%rsp)\n movups %xmm7, 176(%rsp)\n"
+            "movq %rsp, %rdi\n movq %r14, %rsi\n callq " AOT_CSYM(aot_async_back_c) "\n movq %rax, %r11\n"
+            "movups 64(%rsp), %xmm0\n movups 80(%rsp), %xmm1\n movups 96(%rsp), %xmm2\n movups 112(%rsp), %xmm3\n"
+            "movups 128(%rsp), %xmm4\n movups 144(%rsp), %xmm5\n movups 160(%rsp), %xmm6\n movups 176(%rsp), %xmm7\n"
+            "movq (%rsp), %rdi\n movq 8(%rsp), %rsi\n movq 16(%rsp), %rdx\n movq 24(%rsp), %rcx\n movq 32(%rsp), %r8\n movq 40(%rsp), %r9\n"
+            "movq 48(%rsp), %rax\n movq 56(%rsp), %r13\n movq 192(%rsp), %r14\n leave\n jmpq *%r11");
+}
+void aot_when_back(cpu_t *c, void (*fn)(void *, u64 *), void *arg) {
+    u64 *ctx = (u64 *)c->x[22];
+    waiting *w = aot_kept_malloc(c, sizeof *w), *old; /* the call is still to be made */
+    if (!w) abort();
+    *w = (waiting){NULL, (u64)ctx, ctx[1], fn, arg};
+    ctx[1] = (u64)async_back;
+    pthread_mutex_lock(&waiting_lock);
+    old = take_waiting((u64)ctx); /* of a call that never came back */
+    waiting **p = &all_waiting[((u64)ctx >> 4 ^ (u64)ctx >> 12) & 255];
+    w->next = *p, *p = w;
+    pthread_mutex_unlock(&waiting_lock);
+    aot_kept_free(c, old);
+}
+static void xi_back(void *how, u64 *r) {
+    for (int i = 0; i < 4; i++) {
+        if ((u64)how >> (8 + i) & 1) r[i] = xi_to_arm(r[i]);
+        if ((u64)how >> 14 & 1) r[i] = xi_data_to_arm(r[i]);
+    }
+}
+
+/* The registers of such a call, before and after it: how as for aot_call_swiftxi. */
+static void xi_args(cpu_t *c, u32 how) {
+    for (int i = 0; i < 8; i++) {
+        if (how >> i & 1) c->x[i] = xi_to_x86(c->x[i]);
+        if (how >> 13 & 1) c->x[i] = xi_data_to_x86(c->x[i]);
+    }
+    if (how >> 15 & 1 && how >> 8 & 0x4f) aot_when_back(c, xi_back, (void *)(u64)how);
+}
+static void xi_results(cpu_t *c, u32 how) {
+    if (how >> 15 & 1) return;
+    xi_back((void *)(u64)how, c->x);
+    if (how >> 12 & 1) xi_class_witnesses(c->x[0]);
+}
+
+/* A call to a native Swift function with such a reference in argument registers (how bits 0-7) or result registers
+ * (bits 8-11), known from its mangled name (swiftxi.rs). Another translated image uses the arm rule itself.
+ * Bit 12: the result is the new metadata of a generic class of the program. Bit 13: a Data? is among the arguments, bit 14:
+ * among the results. Bit 15: an async function, whose results come to its continuation. */
+void aot_call_swiftxi(cpu_t *c, u64 target, u32 how) {
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
+    xi_args(c, how);
+    aot_call_generic(c, target);
+    xi_results(c, how);
+}
+
+/* The same for a call whose arm64 stack arguments are packed as well (aot_rt.c). */
+void aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);
+void aot_call_swiftpkxi(cpu_t *c, u64 target, const unsigned short *pk, u32 n, u32 how) {
+    int ours = aot_is_entry(target);
+    if (!ours) xi_args(c, how);
+    aot_call_swiftpk(c, target, pk, n);
+    if (!ours) xi_results(c, how);
+}
+
+/* The value witnesses of a type laid out as one reference, with the arm rule. libswiftCore's builtin tables ($sBoWV a
+ * native object, $sBOWV an unknown (ObjC) object, $sBbWV a bridge object) are x86 code with the x86 rule, but the
+ * metadata of a translated program's own classes and single-reference structs points at them while the program's code
+ * inlines the arm rule: a VA?? (struct VA { var k: K }) built there read as `some` through the x86 runtime's generic
+ * path. link.rs binds those metadata to these copies instead. Copying and destroying a value is the same on both: they
+ * go to the native table's own witnesses. Swift's calling convention is C's for these signatures. */
+typedef struct swift_vwt {
+    void *(*init_buffer)(void *, void *, const void *);
+    void (*destroy)(void *, const void *);
+    void *(*init_copy)(void *, void *, const void *);
+    void *(*assign_copy)(void *, void *, const void *);
+    void *(*init_take)(void *, void *, const void *);
+    void *(*assign_take)(void *, void *, const void *);
+    unsigned (*get_tag)(const void *, unsigned, const void *);
+    void (*store_tag)(void *, unsigned, unsigned, const void *);
+    u64 size, stride;
+    u32 flags, xi_count;
+} swift_vwt;
+_Static_assert(sizeof(swift_vwt) == 88, "ValueWitnessTable");
+
+/* alignment 8 (mask 7), not POD (IsNonPOD 0x10000), inline, bitwise takable */
+#define XI_FLAGS 0x10007u
+
+/* The empty case of an Optional around such a value, arm rule (the runtime's getEnumTagSinglePayloadImpl and its
+ * store twin for a payload of 8 bytes with XI_COUNT extra inhabitants: more empty cases than that would take a tag
+ * byte after the payload). */
+static unsigned xi_arm_get_tag(const void *value, unsigned empty, const void *self) {
+    if (empty > XI_COUNT && ((const u8 *)value)[8]) {
+        u32 idx;
+        memcpy(&idx, value, 4);
+        return idx + XI_COUNT + 1;
+    }
+    u64 v;
+    memcpy(&v, value, 8);
+    return v < XI_LEAST ? (unsigned)v + 1 : 0; /* as arm64's: no check against the count */
+}
+
+static void xi_arm_store_tag(void *value, unsigned tag, unsigned empty, const void *self) {
+    int extra = empty > XI_COUNT;
+    if (tag <= XI_COUNT) {
+        if (extra) ((u8 *)value)[8] = 0;
+        if (tag == 0) return;
+        u64 v = tag - 1;
+        memcpy(value, &v, 8);
+        return;
+    }
+    u64 idx = tag - 1 - XI_COUNT;
+    memcpy(value, &idx, 8);
+    if (extra) ((u8 *)value)[8] = 1;
+}
+
+enum { XI_BO, XI_BUNK, XI_BB, XI_N };
+static const char *const xi_native_name[XI_N] = { "$sBoWV", "$sBOWV", "$sBbWV" };
+static const swift_vwt *xi_native_tab[XI_N];
+
+static const swift_vwt *xi_native(int k) {
+    const swift_vwt *t = __atomic_load_n(&xi_native_tab[k], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(t != 0, 1)) return t;
+    t = rt_sym(xi_native_name[k]);
+    if (!t) {
+        aot_err("m27aot: %s not found, a Swift value cannot be copied\n", xi_native_name[k]);
+        abort();
+    }
+    if (t->size != 8 || t->stride != 8 || t->flags != XI_FLAGS || t->xi_count != XI_COUNT)
+        aot_err("m27aot: %s is size %llu stride %llu flags %x xi %u, the arm-rule copy says 8 8 %x %u\n", xi_native_name[k],
+                (unsigned long long)t->size, (unsigned long long)t->stride, t->flags, t->xi_count, XI_FLAGS, XI_COUNT);
+    __atomic_store_n(&xi_native_tab[k], t, __ATOMIC_RELEASE);
+    return t;
+}
+
+#define XI_COPIES(K)                                                                                       \
+    static void *K##_ib(void *d, void *s, const void *m) { return xi_native(K)->init_buffer(d, s, m); }   \
+    static void K##_de(void *o, const void *m) { xi_native(K)->destroy(o, m); }                           \
+    static void *K##_ic(void *d, void *s, const void *m) { return xi_native(K)->init_copy(d, s, m); }     \
+    static void *K##_ac(void *d, void *s, const void *m) { return xi_native(K)->assign_copy(d, s, m); }   \
+    static void *K##_it(void *d, void *s, const void *m) { return xi_native(K)->init_take(d, s, m); }     \
+    static void *K##_at(void *d, void *s, const void *m) { return xi_native(K)->assign_take(d, s, m); }
+XI_COPIES(XI_BO)
+XI_COPIES(XI_BUNK)
+XI_COPIES(XI_BB)
+#define XI_VWT(K) { K##_ib, K##_de, K##_ic, K##_ac, K##_it, K##_at, xi_arm_get_tag, xi_arm_store_tag, 8, 8, XI_FLAGS, XI_COUNT }
+/* named in link.rs ARM_RULE_VWT; a hidden symbol, bound to within the image only */
+#pragma GCC visibility push(hidden)
+const swift_vwt aot_xi_Bo = XI_VWT(XI_BO);
+const swift_vwt aot_xi_BO = XI_VWT(XI_BUNK);
+const swift_vwt aot_xi_Bb = XI_VWT(XI_BB);
+#pragma GCC visibility pop
+/* The metadata of a non-generic class names its table in the image, where link.rs redirects it. That of a generic one
+ * (Box<Int>) is made at run time, with the runtime's own table: the same redirection, on the word before the metadata. */
+static void xi_class_witnesses(u64 md) {
+    static const swift_vwt *const arm[XI_N] = { &aot_xi_Bo, &aot_xi_BO, &aot_xi_Bb };
+    if (!md) return;
+    for (int k = 0; k < XI_N; k++)
+        if (M64(md - 8) == (u64)xi_native(k)) M64(md - 8) = (u64)arm[k];
 }
 
 /* A C function called through a pointer that a register-by-register call would get wrong: what its bridge does for a
@@ -2390,24 +2796,34 @@ void aot_midi(cpu_t *c, u64 target, u32 how) {
 void aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));
 void aot_pthread_stack(cpu_t *c, u64 target, u32 how);
 void aot_fenv(cpu_t *c, u32 which);
+/* the type's letter, as in Kind::RetExt */
+static u64 ret_ext_by(u64 r, u64 how) {
+    return how == 'c' ? (u32)(int)(signed char)r : how == 's' ? (u32)(int)(short)r : how == 'S' ? (u16)r : (u8)r;
+}
 static void aot_call_special(cpu_t *c, u64 target, csig_cache *cc) {
     typedef struct { u64 n[3], fn; } spec;
     spec *s = (spec *)__atomic_load_n(&cc->sig, __ATOMIC_ACQUIRE);
     if (!s) {
         char *p = (char *)cc->enc + 2;
+        aot_args k;
+        aot_args_keep(&k, c);
         s = calloc(1, sizeof *s);
         for (int i = 0; i < 3; i++) {
             s->n[i] = strtoull(p, &p, 10);
             p += *p == ',';
         }
         s->fn = *p == ':' ? (u64)dlsym(RTLD_DEFAULT, p + 1) : 0;
+        aot_args_back(&k, c);
         if (!s->fn) s->fn = target;
         __atomic_store_n(&cc->sig, (asig *)s, __ATOMIC_RELEASE);
     }
     const u64 *n = s->n;
     xva va = { 48, 304, NULL, NULL };
     switch (cc->enc[1]) {
-    case 'i': aot_call_vaint(c, target, n[0]); break;
+    case 'i':
+        aot_call_vaint(c, target, n[0]);
+        if (n[1]) c->x[0] = ret_ext_by(c->x[0], n[1]);
+        break;
     case 'f': aot_call_fmt(c, target, n[0], n[1], n[2]); break;
     case 'p': aot_call_pairs(c, target, n[0], n[1]); break;
     case 'v': aot_call_vafmt(c, s->fn, n[0], n[1]); break;
@@ -2422,17 +2838,16 @@ static void aot_call_special(cpu_t *c, u64 target, csig_cache *cc) {
         aot_call_generic(c, target);
         break;
     case 'l': aot_call_valist(c, target, n[0], n[1]); break;
-    case 'r': { /* the type's letter, as in Kind::RetExt */
+    case 'r':
         aot_call_generic(c, target);
-        u64 r = c->x[0];
-        c->x[0] = n[0] == 'c' ? (u32)(int)(signed char)r : n[0] == 's' ? (u32)(int)(short)r : n[0] == 'S' ? (u16)r : (u8)r;
+        c->x[0] = ret_ext_by(c->x[0], n[0]);
         break;
-    }
     case 'j': aot_longjmp(c, n[0]);
     case 't': aot_pthread_stack(c, target, n[0]); break;
     case 'I': aot_get_imp(c, target, n[0]); break;
     case 'J': aot_jit_call(c, target, n[0]); break;
     case 'm': aot_midi(c, target, n[0]); break;
+    case 'c': aot_cm_class(c, target, n[0]); break;
     case 's': aot_ssl_cipher(c, target, n[0]); break;
     case 'g': aot_gss(c, target, n[0]); break;
     case 'G': aot_gss_set(c, target, n[0]); break;

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Anathema USB Installer
+GenericName=USB installer maker
+Comment=Put the Anathema installer on a USB drive to start up another PC from
+Exec=anathema-installer
+Icon=net.summyt.anathema.installer
+Terminal=false
+Categories=System;Utility;
+StartupNotify=true
+StartupWMClass=net.summyt.anathema.installer
+Keywords=macOS;Anathema;USB;installer;

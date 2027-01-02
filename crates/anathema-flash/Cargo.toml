@@ -1,6 +1,6 @@
 [package]
 name = "anathema-flash"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -25,10 +25,10 @@ ruzstd = "0.7"
 sha2 = "0.10"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "json", "system-proxy"] }
 
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "system-proxy"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

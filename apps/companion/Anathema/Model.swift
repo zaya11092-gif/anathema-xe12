@@ -49,6 +49,8 @@ struct PCFacts {
     /// Nil when it isn't known which system starts.
     var startWith: String?
     var hardware: [Part] = []
+    /// The chips macOS is using, as "pci:14e4:4359".
+    var chipsInUse: Set<String> = []
     var unfinished: [NewDriver] = []
     var components: [Component] = []
     /// The version people mean when they say "I have Anathema 0.1.2". Nil on a Mac without Anathema.
@@ -59,13 +61,21 @@ struct PCFacts {
     var saves: [Save] = []
     var addedDrivers: [AddedDriver] = []
     var builtInDrivers: [BuiltInDriver] = []
-    /// Nil until the list was downloaded and its signature checked.
-    var driverList: DriverList?
+    /// For this PC, from the signed release. Nil until it was downloaded and its signature checked.
+    var driverOffers: [DriverOffer]?
     var driverListFailed = false
-    /// Why this installation can't add drivers, in words. Nil when it can.
-    var driversNotReady: String?
+    /// Why this installation can't add drivers: the service's code, and in words. Nil when it can.
+    var driversNotReadyCode: String?
+    var driversNotReady: String? {
+        driverServiceSilent ? DriverTrouble.sentence("no-answer") : driversNotReadyCode.map { DriverTrouble.sentence($0, canGoBack: earlier != nil) }
+    }
     var driverRestartNeeded = false
+    /// The names of Anathema's drivers that are turned off because the last starts failed.
+    var turnedOffDrivers: [String] = []
+    /// One more start with them is set up and waits for a restart.
+    var driverRetryWaits = false
     var driverNotice: DriverNotice?
+    var driversLeftOut: DriversLeftOut?
     var administrator = true
     /// What the driver service has to say for the maker of a driver.
     var driverServiceReport: String?
@@ -79,12 +89,27 @@ struct PCFacts {
     var systemChecked = true
     var downloadBytes: Int64?
     var downloadPage: URL?
+    /// A newer version that is out with nothing to install from here.
+    var newerOut: NewerOut?
     /// Why the last update or "Go Back" didn't happen.
     var updateProblem: InstallProblem?
     /// The system version the last update replaced, when it can be put back.
     var earlier: String?
+    /// Going back puts the passwords from before the update back too.
+    var earlierHasOwnPasswords = false
+    /// An update of the whole system is offered: its version, and what it takes on this PC.
+    var wholeVersion: String?
+    var whole: WholeNeeds?
+    /// How much has to be freed before it can start. Nil when there is enough.
+    var roomToFree: Int64?
+    /// Only administrators can install, and this person isn't one.
+    var needsAdministrator = false
+    /// What a graphics driver wrote down when the card didn't work out.
+    var graphics: GraphicsRecord?
     /// This PC has nothing that could add a driver.
     var noDriverService = false
+    /// It has, but the driver service doesn't answer.
+    var driverServiceSilent = false
     /// The engine's hardware report, for the copy on Help.
     var details = ""
     /// The installed system's version as install.json has it, for comparing with releases.
@@ -94,7 +119,14 @@ struct PCFacts {
 /// What a person can ask for.
 enum PCAction {
     case update([Component]), finishUpdate, goBack(Save), saveNow, makeInstaller(USBDrive, version: String), stopInstaller, newInstaller, checkAgain, undoUpdate
-    case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, readDriverNotice(Int)
+    /// Stop making the files of a whole update, and put them in place once they are made.
+    case stopMaking, placeUpdate
+    /// The offers were on the screen, and the automatic look was switched on or off.
+    case sawUpdates, automaticChanged
+    case retryGraphics
+    /// Get what the cards need from their makers.
+    case setUpCards, stopCards, restartForCards
+    case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, useAllDrivers, readDriverNotice(Int), retryDrivers
 }
 
 @MainActor
@@ -110,6 +142,10 @@ protocol PCSource: AnyObject {
     func usbDrives() async -> [USBDrive]
     /// Looks at a driver file and changes nothing.
     func inspect(_ url: URL) async -> DriverFile
+    /// The same for one of the signed release, which is downloaded first.
+    func inspect(_ offer: DriverOffer) async -> DriverFile
+    /// The same for an added driver that was switched off.
+    func inspect(again driver: AddedDriver) async -> DriverFile
     /// The driver page is shown: read what is added and get the list. `again` after "Try Again".
     func openDrivers(_ model: PCModel, again: Bool) async
     /// Gives up looking at a file.
@@ -200,10 +236,14 @@ final class PCModel {
         get { facts.startWith ?? "" }
         set { facts.startWith = newValue }
     }
+    /// Nil when this PC's cards have all they need.
+    var cardSetup: CardSetup? { didSet { forgetGonePages() } }
     /// Why a driver file that was opened can't be added.
     var notAdded: NotAdded?
     /// The driver file somebody is looking at.
     var lookingAt: LookingAt?
+    /// The added driver that is being kept or removed right now. The service takes one request after the other.
+    var changingDriver: DriverChange?
     /// Set to a system's name to ask about restarting into it.
     var restartInto: String?
     /// Drivers that are switched off, by the part's name, and those that were off at the last start.
@@ -257,9 +297,11 @@ final class PCModel {
     var notices: [Notice] {
         var all: [Notice] = []
         if let broken { all.append(Notice(title: "\(broken.name) Isn't Working", page: .part(broken.name))) }
+        if let cardSetup { all.append(Notice(title: cardSetup.step == .added ? "Restart to Finish" : "Finish Setting Up", page: .cards)) }
         if let driver = driverOnTrial, driver.state == .trying { all.append(Notice(title: "Keep the New Driver?", page: .drivers)) }
         else if driversWaitForRestart { all.append(Notice(title: "Restart for a Driver", page: .drivers)) }
         if updateStep == .ready { all.append(Notice(title: "Restart to Update", page: .updates)) }
+        else if updateStep == .made { all.append(Notice(title: "Finish the Update", page: .updates)) }
         else if !updates.isEmpty { all.append(Notice(title: updates.count == 1 ? "Update Available" : "Updates Available", page: .updates, count: updates.count)) }
         return all
     }
@@ -311,16 +353,23 @@ final class PCModel {
     }
 
     /// What the top of Software Update shows.
-    enum UpdatesTop: Equatable { case offline, loading, restart, installing, available, upToDate, partly, failed, never }
+    enum UpdatesTop: Equatable { case offline, loading, restart, installing, making, paused, made, available, newer, upToDate, partly, failed, never }
     var updatesTop: UpdatesTop {
         // what is already downloaded needs no internet and no new look
-        if updateStep == .ready { return .restart }
-        if case .installing = updateStep { return .installing }
+        switch updateStep {
+        case .ready: return .restart
+        case .installing: return .installing
+        case .making: return .making
+        case .paused: return .paused
+        case .made: return .made
+        case .waiting: break
+        }
         if situation == .offline { return .offline }
         if situation == .loading || facts.checking { return .loading }
         if !updates.isEmpty { return .available }
         if facts.checkFailed { return .failed }
         if lastCheck == nil || !facts.checkedNow { return .never }
+        if facts.newerOut != nil { return .newer }
         // "up to date" only when everything was looked at
         return facts.systemChecked ? .upToDate : .partly
     }
@@ -334,7 +383,7 @@ final class PCModel {
 
     /// Every page there is to go to.
     var allPages: [Page] {
-        [.yourPC] + sidebar.flatMap(\.self) + [.updates, .startup, .menuBar] + questions.map { .question($0.title) }
+        [.yourPC] + sidebar.flatMap(\.self) + (cardSetup == nil ? [] : [.cards]) + [.updates, .startup, .menuBar] + questions.map { .question($0.title) }
     }
 
     /// What search lists for these words: a page by its name, or a thing on it.
@@ -376,9 +425,15 @@ final class PCModel {
     /// A question about a system that has gone has no page any more.
     private func forgetGonePages() {
         let there = Set(questions.map(\.title))
-        func gone(_ one: Page) -> Bool { if case .question(let title) = one { !there.contains(title) } else { false } }
+        func gone(_ one: Page) -> Bool {
+            switch one {
+            case .question(let title): !there.contains(title)
+            case .cards: cardSetup == nil
+            default: false
+            }
+        }
         before.removeAll(where: gone); after.removeAll(where: gone)
-        if gone(page) { page = .help }
+        if gone(page) { page = page == .cards ? .yourPC : .help }
         while before.last == page { before.removeLast() }
         while after.last == page { after.removeLast() }
     }
@@ -399,10 +454,35 @@ final class PCModel {
 
     // MARK: What a person can do
 
-    enum UpdateStep: Equatable { case waiting, installing(Double), ready }
+    enum UpdateStep: Equatable {
+        case waiting, installing(Double), ready
+        /// An update of the whole system: this PC makes the new files, with what it is at. That takes long and can be stopped.
+        case making(String, Double), paused
+        /// The new files are made. They change places when the person says so.
+        case made
+    }
     /// The names of what is being updated right now.
     var updating: Set<String> = []
     var updateStep = UpdateStep.waiting
+    /// The person asked to stop, and the helper gets to a good moment for it.
+    var stopping = false
+    /// This PC restarts by itself now: twice after an update of the whole system, once after going back.
+    enum Restarting { case twice, once }
+    var restarting: Restarting?
+    /// The helper is putting the earlier app back, so nothing can be installed for a moment.
+    var updatesHeld = false
+    enum GraphicsRetry { case offered, working, ready, failed }
+    var graphicsRetry = GraphicsRetry.offered
+
+    /// Whether these can be installed right now.
+    func canStart(_ chosen: [Component]) -> Bool {
+        guard updateStep == .waiting || updateStep == .paused, !updatesHeld, !facts.needsAdministrator else { return false }
+        // the app goes first, and it fits
+        return facts.roomToFree == nil || chosen.contains { $0.name == "Anathema App" }
+    }
+    var canGoBack: Bool { (updateStep == .waiting || updateStep == .paused) && !updatesHeld && !facts.needsAdministrator }
+    /// The app is updated first and opens again, and only then offers the whole system.
+    var inTwoSteps: Bool { facts.whole != nil && updates.contains { $0.name == "Anathema App" } }
     var lastCheck: Date?
     /// How much an update would download.
     var downloadSize: Int64 { facts.downloadBytes ?? updates.reduce(0) { $0 + $1.bytes } }
@@ -416,6 +496,12 @@ final class PCModel {
     func startUpdate(_ chosen: [Component]) { source.perform(.update(chosen), on: self) }
     func finishUpdate() { source.perform(.finishUpdate, on: self) }
     func undoUpdate() { source.perform(.undoUpdate, on: self) }
+    func stopMaking() { source.perform(.stopMaking, on: self) }
+    func continueUpdate() { source.perform(.update(updates.filter { $0.name != "Anathema App" }), on: self) }
+    func placeUpdate() { source.perform(.placeUpdate, on: self) }
+    func sawUpdates() { source.perform(.sawUpdates, on: self) }
+    func automaticChanged() { source.perform(.automaticChanged, on: self) }
+    func retryGraphics() { source.perform(.retryGraphics, on: self) }
     func goBack(to save: Save) { source.perform(.goBack(save), on: self) }
     func saveNow() { source.perform(.saveNow, on: self) }
     func makeInstaller(onto drive: USBDrive, version: String) { source.perform(.makeInstaller(drive, version: version), on: self) }

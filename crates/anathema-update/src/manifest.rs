@@ -14,6 +14,15 @@ pub const MANIFEST_MAX: u64 = 1024 * 1024;
 /// The one file of an app update.
 pub const APP_TAR: &str = "Anathema.app.tar";
 pub const APP_TARGET: &str = "app:Anathema.app";
+/// The system programs a system update replaces, one tar (programs.rs). Helpers that cannot do that refuse the target.
+pub const PROGRAMS_TAR: &str = "programs.tar";
+pub const PROGRAMS_TARGET: &str = "programs:programs.tar";
+/// The signed list of the system files an update of the whole system exchanges (system.rs). This Mac has made them before.
+pub const PARTS: &str = "parts.json";
+pub const PARTS_TARGET: &str = "system:parts.json";
+/// What this Mac makes the new system files and the kext collection with (prepare.rs).
+pub const KIT: &str = "kit.tar";
+pub const KIT_TARGET: &str = "system:kit.tar";
 /// Where a drivers update puts its files on the ESP. The installer links them from there.
 pub const DRIVERS_DIR: &str = "anathema/drivers";
 
@@ -27,6 +36,18 @@ pub struct FileEntry {
     /// Drivers only: the hardware this driver is for (see `check_match`).
     #[serde(rename = "match", default, skip_serializing_if = "Option::is_none")]
     pub matching: Option<Value>,
+    /// Drivers only, for people, all optional: "approved" or "test" (the default), a name, a version and a short text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// Drivers only: the macOS builds it is for. Without it the driver service's own check of the driver decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos: Option<Vec<String>>,
 }
 
 /// The macOS build a system update is made for.
@@ -52,6 +73,12 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos: Option<MacOs>,
     pub files: Vec<FileEntry>,
+}
+
+impl Manifest {
+    pub fn has(&self, target: &str) -> bool {
+        self.files.iter().any(|f| f.target == target)
+    }
 }
 
 pub fn parse_key(b64: &str) -> Result<VerifyingKey, String> {
@@ -152,9 +179,28 @@ fn check_macos(m: &MacOs) -> bool {
     let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|c| c.is_ascii_digit());
     let parts: Vec<&str> = m.version.split('.').collect();
     let version = parts.len() <= 3 && parts.iter().all(|p| digits(p, 4));
-    let b = m.build.strip_suffix(|c: char| c.is_ascii_lowercase()).unwrap_or(&m.build);
-    let build = b.find(|c: char| c.is_ascii_uppercase()).is_some_and(|i| digits(&b[..i], 3) && digits(&b[i + 1..], 5));
-    version && build
+    version && check_build(&m.build)
+}
+
+fn check_build(build: &str) -> bool {
+    let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|c| c.is_ascii_digit());
+    let b = build.strip_suffix(|c: char| c.is_ascii_lowercase()).unwrap_or(build);
+    b.find(|c: char| c.is_ascii_uppercase()).is_some_and(|i| digits(&b[..i], 3) && digits(&b[i + 1..], 5))
+}
+
+/// What a driver says about itself for people.
+fn check_about(f: &FileEntry) -> bool {
+    let text = |t: &Option<String>, max: usize| t.as_ref().map_or(true, |t| !t.is_empty() && t.chars().count() <= max && !t.chars().any(char::is_control));
+    f.level.as_ref().map_or(true, |l| l == "approved" || l == "test")
+        && text(&f.title, 64)
+        && text(&f.version, 32)
+        && text(&f.about, 300)
+        && f.macos.as_ref().map_or(true, |b| !b.is_empty() && b.iter().all(|b| check_build(b)))
+}
+
+/// Whether a system update's file goes to the boot partition, not to the volume.
+pub fn for_esp(target: &str) -> bool {
+    ![PROGRAMS_TARGET, PARTS_TARGET, KIT_TARGET].contains(&target)
 }
 
 /// Returns the path on the ESP (without the `esp:` prefix) for an allowed target.
@@ -230,6 +276,9 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         if !drivers && f.matching.is_some() {
             return Err(format!("{}: only drivers say which hardware they are for", f.name));
         }
+        if !drivers && (f.level.is_some() || f.title.is_some() || f.version.is_some() || f.about.is_some() || f.macos.is_some()) {
+            return Err(format!("{}: only drivers have a level, a title, a version, a text and macOS builds", f.name));
+        }
         let driver_path;
         let path = if drivers {
             if !f.name.strip_suffix(".kext.tar").is_some_and(|s| !s.is_empty() && !s.starts_with('.')) {
@@ -242,7 +291,39 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
             if !f.matching.as_ref().is_some_and(check_match) {
                 return Err(format!("bad or missing match for {}", f.name));
             }
+            if !check_about(f) {
+                return Err(format!("bad level, title, version, text or macOS builds for {}", f.name));
+            }
             &driver_path
+        } else if !app && f.target == PROGRAMS_TARGET {
+            if f.name != PROGRAMS_TAR || f.component != "programs" {
+                return Err(format!("the programs of an update are {PROGRAMS_TAR} for {PROGRAMS_TARGET}"));
+            }
+            // the list of system programs, which has to name them, is in the kext collection
+            if !m.files.iter().any(|f| f.target.eq_ignore_ascii_case("esp:anathema/xkc.bin")) {
+                return Err("an update that replaces programs needs a kext collection".into());
+            }
+            PROGRAMS_TARGET
+        } else if !app && f.target == PARTS_TARGET {
+            if f.name != PARTS || f.component != "system" {
+                return Err(format!("the list of system files is {PARTS} for {PARTS_TARGET}"));
+            }
+            if !m.files.iter().any(|f| f.target.eq_ignore_ascii_case("esp:anathema/xkc.bin")) {
+                return Err("an update of the whole system needs a kext collection".into());
+            }
+            if m.files.iter().any(|f| f.target == PROGRAMS_TARGET) {
+                return Err("an update brings single programs or the whole system, not both".into());
+            }
+            PARTS_TARGET
+        } else if !app && f.target == KIT_TARGET {
+            if f.name != KIT || f.component != "system" || !m.has(PARTS_TARGET) {
+                return Err(format!("{KIT} goes with {PARTS}"));
+            }
+            // linked on the Mac, where it always has this name
+            if !m.files.iter().any(|f| f.target.eq_ignore_ascii_case("esp:anathema/xkc.bin") && f.name == "xkc.bin") {
+                return Err("the kext collection of an update with a kit is xkc.bin".into());
+            }
+            KIT_TARGET
         } else if !app {
             esp_path(&f.target)?
         } else if f.name == APP_TAR && f.target == APP_TARGET && f.component == "app" {
@@ -256,7 +337,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         if f.sha256.len() != 64 || !f.sha256.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(format!("bad sha256 for {}", f.name));
         }
-        if !app && !matches!(f.component.as_str(), "loader" | "kernel" | "kexts" | "boot-args" | "other") {
+        if !app && for_esp(path) && !matches!(f.component.as_str(), "loader" | "kernel" | "kexts" | "boot-args" | "other") {
             return Err(format!("bad component {:?}", f.component));
         }
         // FAT is case-insensitive, so compare lowercase

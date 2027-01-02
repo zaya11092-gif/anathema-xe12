@@ -3,36 +3,75 @@
 
 mod pl;
 pub mod iconqueue;
+pub mod progress;
 pub mod region;
+pub mod share;
 pub mod tree;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use plist::{Dictionary, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tree::{basename, dirname, join, load_manifest, Content};
+use tree::{dirname, join, load_manifest, Content};
 pub mod home;
 pub use tree::{Data, Inode, MemFs, Meta, Node, Tree};
 
 const NECP: &[u8] = include_bytes!("../data/necp.plist");
 const NETDETECT: &[u8] = include_bytes!("../data/netdetect.plist");
 const FUSEBOARD: &[u8] = include_bytes!("../data/FuseBoard.plist");
+/// What an update does about each setting the installer writes (tools/release/settings.txt).
+const SETTINGS: &str = include_str!("../../../tools/release/settings.txt");
 const KEYBOARDS: &str = include_str!("../data/keyboards.tsv");
 const HYBRIDSEARCH: &[u8] = include_bytes!("../data/GenerativeLearningPlatform.plist");
-// apply.sh takes these two from next to itself (see anathema-bootfix.sh for what the job does at boot)
+// apply.sh takes these from next to itself (see anathema-bootfix.sh for what the job does at boot)
 const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
+const UNMOUNT_FAT_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-unmount-fat.sh");
 const DATAVOL_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-datavol.sh");
 const BOOTFIX_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist");
+// Shuts the PC down in order when the battery driver says the battery is empty; launchd starts it on that and never without a battery.
+pub const BATTERY_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-battery-empty.sh");
+pub const BATTERY_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/net.summyt.anathema.battery-empty.plist");
+// Switches sleep off where the display could not come back from it, and on again where it can
+pub const SLEEP_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-sleep-switch.sh");
+pub const SLEEP_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/net.summyt.anathema.sleep-switch.plist");
+// Starts airportd anew when our Wi-Fi interface has come back; launchd starts it when there is one (tools/m27/r273/wifireturn).
+pub const WIFI_RETURN: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-wifi-return");
+pub const WIFI_RETURN_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/net.summyt.anathema.wifi-return.plist");
+// Keeps a laptop's brightness over a restart; launchd starts it where our driver has a panel (tools/m27/r273/brightness).
+pub const BRIGHTNESS: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-brightness");
+pub const BRIGHTNESS_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/net.summyt.anathema.brightness.plist");
+/// Keeps audiomxd from spinning at the login window; the file says why.
+pub const LOGIN_AUDIO_PL: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-login-audio.pl");
+pub const LOGIN_AUDIO_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/net.summyt.anathema.login-audio.plist");
+/// At login, once per account: Apple's own call chooses the default picture, so that Settings shows its name and preview.
+/// The picture the login window shows, before a login and after a logout: Apple's link names a HEIC with full colour
+/// resolution (4:4:4). Without Metal WindowServer draws only 4:2:0 video surfaces and leaves a hole for every other one, so
+/// the login window stayed grey. Apple's JPEG of the same picture lies next to it.
+pub const LOGIN_PICTURE: &str = "/System/Library/CoreServices/DefaultDesktop.heic";
+pub const LOGIN_HEIC: &str = "/System/Library/Wallpapers/.default/DefaultAerial.heic";
+pub const LOGIN_JPEG: &str = "/System/Library/Wallpapers/.default/DefaultAerial.jpg";
+pub const WALLPAPER_JS: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-wallpaper.js");
+pub const WALLPAPER_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/net.summyt.anathema.wallpaper.plist");
 // OpenCL's CPU engine for Mac Catalyst programs (tools/m27/r273/clcat has the source and the build).
 const CLCAT: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/libxldcpuengine.dylib");
 // Holds bluetoothd's service name while bluetoothd is off (tools/m27/r273/btstub has the source and the build).
 const BTSTUB: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-btstub");
 const BTSTUB_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.btstub.plist");
+// The same program in the place of Apple's BlueTool, whose answer bluetoothd waits for.
+const BLUETOOL_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bluetool.plist");
+// A silent sound output and the watcher that shows it only while there is no other one (tools/m27/r273/nosound).
+pub const NOSOUND: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-nosound");
+pub const NOSOUND_INFO: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-nosound-Info.plist");
+pub const NOSOUNDD: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-nosoundd");
+const NOSOUNDD_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.nosound.plist");
 // Answers in softwareupdated's place while that is off (tools/m27/r273/sustub has the source and the build).
 const SUSTUB: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-sustub");
 const SUSTUB_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.sustub.plist");
+// Says that Apple's Command Line Tools are for Apple silicon only, instead of offering them (tools/m27/r273/cltnote).
+pub const CLTNOTE: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-cltnote");
+pub const CLTNOTE_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.cltnote.plist");
 // a boot task is done before the first daemon starts, so it also mounts the Data volume: mds aborts without it
-const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\n/usr/bin/timeout -k 5 30 /usr/local/sbin/anathema-datavol early\nexit 0\n";
+const FEATUREFLAGS: &str = include_str!("../data/init_featureflags.sh");
 
 // the on-stick disk installer (the app comes with the payload), as tools/m27/r273/usb/fix-usb/pay/apply.sh installs it
 const INSTALL_SH: &str = include_str!("../../../tools/m27/r273/usb/agent/install-to-disk.sh");
@@ -44,48 +83,15 @@ pub const INSTALLER_SCRIPTS: [&str; 3] = [INSTALL_SH, AGENT_SH, AGENT_PLIST];
 // Anathema.app, the companion every install ships (docs/companion-app.md), as pipeline/45-companion.sh installs it.
 // The root update helper is a plain launch daemon: SMAppService needs a valid signature and the translated app has
 // none. launchd starts it whenever a request lands in the spool, and once at boot.
-const UPDATER_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>net.summyt.anathema.updater</string>
-  <key>ProgramArguments</key>
-  <array><string>/Library/Anathema/anathema-update-helper</string></array>
-  <key>QueueDirectories</key>
-  <array><string>/Library/Anathema/Updates/requests</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>StandardErrorPath</key><string>/Library/Logs/Anathema/updater.err</string>
-  <key>StandardOutPath</key><string>/Library/Logs/Anathema/updater.log</string>
-</dict>
-</plist>
-"#;
+const UPDATER_PLIST: &str = include_str!("../data/net.summyt.anathema.updater.plist");
 /// The driver manager (crates/anathema-driver): launchd starts it for whoever connects to its socket, and once at every
 /// start to see what became of a driver on trial. Everybody may connect; it asks for an administrator itself.
-const DRIVER_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>net.summyt.anathema.driver</string>
-  <key>ProgramArguments</key>
-  <array><string>/Library/Anathema/anathema-driver</string><string>serve</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>Sockets</key>
-  <dict>
-    <key>Listener</key>
-    <dict>
-      <key>SockPathName</key><string>/var/run/net.summyt.anathema.driver.sock</string>
-      <key>SockPathMode</key><integer>438</integer>
-    </dict>
-  </dict>
-  <key>StandardErrorPath</key><string>/Library/Logs/Anathema/driver.err</string>
-</dict>
-</plist>
-"#;
+const DRIVER_PLIST: &str = include_str!("../data/net.summyt.anathema.driver.plist");
 /// The version of the whole system, written into every new installation. This is its only place: the pipeline
-/// (45-companion.sh), the companion app (generate-xcodeproj.py) and the release scripts read it here. A release is an
+/// (45-companion.sh), the companion app (make-app.sh) and the release scripts read it here. A release is an
 /// installer with this very version (installer-release.yml, pack-from-bundle.sh). An older number would offer a fresh
 /// installation an older update; a newer one, and it would never be offered the next.
-pub const SYSTEM_VERSION: &str = "0.1.5";
+pub const SYSTEM_VERSION: &str = "0.2.0";
 /// The first version whose kext collection has the list of system programs (#269). It stays when SYSTEM_VERSION goes on.
 /// Loaders from then on refuse a collection without the list, so updates with boot files are not for older
 /// installations: tools/release/system-update.sh takes its floor for --min-from from here. It is also the first version
@@ -162,6 +168,41 @@ fn uuid_v4() -> Result<String> {
     let h: String = b.iter().map(|x| format!("{x:02X}")).collect();
     Ok(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
 }
+
+/// The mark of the Metal layer (tools/m27/metal/mark.sh) in the Info.plist of its bundle or of AnathemaAccel.kext. It
+/// becomes part of paths, so nothing but 16 hex digits is taken.
+pub fn metal_mark(info: &Path) -> Result<String> {
+    let v = Value::from_file(info).with_context(|| format!("reading {}", info.display()))?;
+    let m = v.as_dictionary().and_then(|d| d.get("AnathemaMetalMark")).and_then(|m| m.as_string()).unwrap_or_default();
+    ensure!(m.len() == 16 && m.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')), "{} has no mark ({m:?}): built before the marks, or not by its build script", info.display());
+    Ok(m.to_string())
+}
+
+/// Every folder of one build's Metal layer: made new, owned by root, and taken away together once no kext on the boot
+/// partition has the mark any more. Metal-MARK holds root's job ([`METAL_JOB`]) and its list, Shaders-MARK what the job
+/// compiled ahead for the card in this PC; an installation leaves it empty.
+pub fn metal_folders(mark: &str) -> Vec<String> {
+    let ours = ["Vulkan", "Metal", "Shaders"].map(|d| format!("/Library/Anathema/{d}-{mark}")); // Vulkan-MARK: up to 0.2.0
+    ours.into_iter().chain([metal_bundle(mark)]).collect()
+}
+
+fn metal_bundle(mark: &str) -> String {
+    format!("/System/Library/Extensions/AnathemaMetal-{mark}.bundle")
+}
+
+/// The Vulkan drivers of one build, in the Metal bundle: sandboxed programs (WebKit's GPU process draws WebGL) may read and
+/// run code from /System/Library/Extensions, not from /Library/Anathema. The layer has the same name built in (drivers.h).
+pub fn vulkan_folder(mark: &str) -> String {
+    format!("{}/Contents/Resources/Vulkan", metal_bundle(mark))
+}
+
+/// In the Metal bundle as it is built: the job, its list and launchd's file for it, which have places of their own on the disk.
+pub const METAL_JOB_DIR: &str = "Contents/Resources/Metal";
+/// The job: a program of ours that launchd starts as root, as the updater. Like that one it isn't in the trust list: the
+/// list says "one of the system's own", with the rights that go with it.
+pub const METAL_JOB: &str = "metalshaders";
+pub const METAL_LIST: &str = "pipelines.txt";
+pub const METAL_PLIST: &str = "net.summyt.anathema.metalshaders.plist";
 
 fn files_under(dir: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -326,6 +367,23 @@ fn rel(p: &str) -> &str {
     p.trim_start_matches('/')
 }
 
+/// Keyboard Setup Assistant, which System Settings > Keyboard > Change Keyboard Type opens by this path, and where
+/// versions up to 0.1.x put it.
+pub const KSA: &str = "/System/Library/CoreServices/KeyboardSetupAssistant.app";
+pub const KSA_OFF: &str = "/System/Library/CoreServices/KeyboardSetupAssistant.app.disabled-by-anathema";
+/// Apple's own switch in com.apple.loginwindow. loginwindow is the only one that opens the assistant by itself, for each
+/// keyboard without a stored type, and asks this first; System Settings doesn't.
+pub const KSA_SWITCH: &str = "disableKeyboardSetupAssistant";
+
+/// Whether an update knows what to do about this setting. Homes have their own repair (`home`), and headless test images
+/// (`HEADLESS_OFF`) and the installer's own stick (disabled.501) are never updated.
+pub fn setting_listed(file: &str, key: &str) -> bool {
+    if !file.starts_with("/Library/Preferences/") && !file.starts_with("/private/var/root/Library/Preferences/") && file != "/private/var/db/com.apple.xpc.launchd/disabled.plist" {
+        return true;
+    }
+    SETTINGS.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('\t')).any(|(f, r)| f == file && r.split_once('\t').is_some_and(|(k, _)| k == key || k == "*"))
+}
+
 impl Applier {
     fn glob(&self, dir: &str, prefix: &str, suffix: &str) -> Vec<String> {
         self.t
@@ -334,6 +392,24 @@ impl Applier {
             .filter(|n| !n.starts_with('.') && n.len() >= prefix.len() + suffix.len() && n.starts_with(prefix) && n.ends_with(suffix))
             .map(|n| join(dir, &n))
             .collect()
+    }
+
+    /// The account's "Public Folder" share, which macOS makes with every account it creates (share.rs). A share that is
+    /// there is kept.
+    fn public_folder_share(&mut self, n: &str, user: &str, full_name: &str, uuid: &str) -> Result<()> {
+        let [group, record] = share::first_account(user, full_name, uuid)?;
+        if self.t.is_file(&join(n, &record.0)) {
+            return Ok(());
+        }
+        let folder = join(n, "sharepoints");
+        self.t.mkdir_p(&folder)?;
+        self.t.chown(&folder, 0, 0);
+        self.t.chmod(&folder, 0o700);
+        for (rel, data) in [group, record] {
+            self.t.write_bytes(&join(n, &rel), &data, 0o600, 0, Some(0))?;
+        }
+        say(&format!("public folder of {user} shared"));
+        Ok(())
     }
 
     fn off(&mut self, p: &str) -> Result<()> {
@@ -367,6 +443,7 @@ impl Applier {
     /// `defaults write BASE KEY value`: binary result, existing meta kept, new files 0644
     fn defaults(&mut self, base: &str, key: &str, val: Value) -> Result<()> {
         let p = format!("{base}.plist");
+        debug_assert!(setting_listed(&p, key), "{key} in {p} is not in tools/release/settings.txt: an update would leave it out");
         let mut v = if self.t.is_file(&p) {
             let bytes = self.t.read(&p)?;
             match pl::load(&bytes) {
@@ -460,16 +537,32 @@ impl Applier {
 
         say("== inst.sh: no Bluetooth controller in QEMU (bluetoothd hangs the session)");
         self.off(&format!("{ld}/com.apple.bluetoothd.plist"))?;
+        self.off(&format!("{ld}/com.apple.BlueTool.plist"))?;
         // With nobody behind its name, ContextStoreAgent and sharingd look it up thousands of times a second, for good.
         // In /System, so that the name is there before WindowServer first asks.
         say("== a stub that answers \"nothing here\" in bluetoothd's place");
         for (p, b, mode) in [
-            ("/usr/local/sbin/anathema-btstub".to_string(), BTSTUB, 0o755),
+            ("/usr/libexec/anathema-bluetooth".to_string(), BTSTUB, 0o755),
+            (format!("{ld}/com.anathema.bluetool.plist"), BLUETOOL_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
             (format!("{ld}/com.anathema.btstub.plist"), BTSTUB_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
         ] {
             self.t.write_bytes(&p, b, mode, 0, Some(0))?;
             say(&format!("installed {}", rel(&p)));
         }
+
+        // Without any output macOS's own Podcasts crashes at Play and Web Audio stands still.
+        say("== a silent sound output for PCs without a sound driver");
+        let hal = "/Library/Audio/Plug-Ins/HAL/AnathemaNoSound.driver/Contents";
+        for (p, b, mode) in [
+            (format!("{hal}/MacOS/AnathemaNoSound"), NOSOUND, 0o755),
+            (format!("{hal}/Info.plist"), NOSOUND_INFO.replace("\r\n", "\n").as_bytes(), 0o644),
+            ("/Library/Anathema/anathema-nosoundd".to_string(), NOSOUNDD, 0o755),
+            (format!("{ld}/com.anathema.nosound.plist"), NOSOUNDD_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
+        ] {
+            self.t.write_bytes(&p, b, mode, 0, Some(0))?;
+            say(&format!("installed {}", rel(&p)));
+        }
+        self.t.chown_r(hal.trim_end_matches("/Contents"), 0, 0); // new folders take the group of /Library, admin
 
         say("== fix273b: system users and groups from the helper's dslocal");
         if let Some(s) = self.dslocal.clone() {
@@ -610,7 +703,6 @@ impl Applier {
 
         say("== fix5/fix68: daemons that crash in QEMU (the crash reporters stay on)");
         for j in [
-            "com.apple.AirPlayXPCHelper",
             "com.apple.analyticsd",
             "com.apple.audioanalyticsd",
             "com.apple.ecosystemanalyticsd",
@@ -634,15 +726,62 @@ impl Applier {
             self.t.mv(h, &format!("{h}.disabled-by-anathema"))?;
         }
         say("== boot-time fixes (anathema-bootfix)");
+        self.helper_dir()?;
         // a Windows checkout may hold both files with CRLF line ends, and /bin/sh would not run that
-        let np = "/usr/local/sbin/anathema-bootfix";
+        let np = "/Library/Anathema/anathema-bootfix";
         self.t.write_bytes(np, BOOTFIX_SH.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
-        let np = "/usr/local/sbin/anathema-datavol";
+        // anathema-bootfix grows macOS's partition to this many bytes at the first start, and removes the file
+        if let Ok(bytes) = fs::read(pay.join("creds/grow")) {
+            self.t.write_bytes("/private/var/db/anathema-grow", &bytes, 0o644, 0, Some(0))?;
+            say("macOS takes over the installer's working space at its first start");
+        }
+        let np = "/Library/Anathema/anathema-datavol";
         self.t.write_bytes(np, DATAVOL_SH.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
-        let np = "/Library/LaunchDaemons/com.anathema.bootfix.plist";
+        let np = "/System/Library/LaunchDaemons/com.anathema.bootfix.plist";
         self.t.write_bytes(np, BOOTFIX_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        say("== FAT volumes leave before launchd stops the programs behind them");
+        let np = "/usr/libexec/mantashutdownhelper";
+        self.t.write_bytes(np, UNMOUNT_FAT_SH.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        say("== shut down in order when a laptop battery is empty");
+        self.helper_dir()?;
+        let np = "/Library/Anathema/anathema-battery-empty";
+        self.t.write_bytes(np, BATTERY_SH.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        let np = "/System/Library/LaunchDaemons/net.summyt.anathema.battery-empty.plist";
+        self.t.write_bytes(np, BATTERY_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        say("== grey Sleep out where the display cannot come back from it");
+        let np = "/Library/Anathema/anathema-sleep-switch";
+        self.t.write_bytes(np, SLEEP_SH.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        let np = "/System/Library/LaunchDaemons/net.summyt.anathema.sleep-switch.plist";
+        self.t.write_bytes(np, SLEEP_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        say("== Wi-Fi joins again when a card comes back");
+        let np = "/Library/Anathema/anathema-wifi-return";
+        self.t.write_bytes(np, WIFI_RETURN, 0o755, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        let np = "/System/Library/LaunchDaemons/net.summyt.anathema.wifi-return.plist";
+        self.t.write_bytes(np, WIFI_RETURN_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+
+        say("== a laptop keeps its brightness over a restart");
+        let np = "/Library/Anathema/anathema-brightness";
+        self.t.write_bytes(np, BRIGHTNESS, 0o755, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        let np = "/System/Library/LaunchDaemons/net.summyt.anathema.brightness.plist";
+        self.t.write_bytes(np, BRIGHTNESS_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        say("== a quiet login window: audiomxd spins while nobody is logged in");
+        let np = "/Library/Anathema/anathema-login-audio";
+        self.t.write_bytes(np, LOGIN_AUDIO_PL.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        let np = "/System/Library/LaunchDaemons/net.summyt.anathema.login-audio.plist";
+        self.t.write_bytes(np, LOGIN_AUDIO_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
 
         say("== no SMC: PerfPowerServices spins");
@@ -650,15 +789,6 @@ impl Applier {
         say("== no Apple silicon hardware: its daemons");
         for j in ["centaurid", "corerepaird", "iomfb_bics_daemon", "iomfb_fdr_loader", "appleh13camerad", "peakpowermanagerd"] {
             self.off(&format!("{ld}/com.apple.{j}.plist"))?;
-        }
-
-        say("== fix7: mediaremoted/mediaremoteagent (the exception path crashes the kernel)");
-        for d in [&ld, &la] {
-            let mut list = self.glob(d, "com.apple.mediaremoted", ".plist");
-            list.extend(self.glob(d, "com.apple.mediaremoteagent", ".plist"));
-            for f in list {
-                self.off(&f)?;
-            }
         }
 
         say("== fix37");
@@ -693,18 +823,7 @@ impl Applier {
         self.t.chown(&p, 0, 0);
         self.t.chmod(&p, 0o600);
         say(&format!("fix37: {u} password set, uuid {uuid}"));
-
-        // a --gpu payload (gpu/iop): IOPresentment stays on, for the display pipe
-        if self.pay.join("gpu/iop").is_file() {
-            say("== fix39 left out (--gpu: IOPresentment stays on)");
-        } else {
-            say("== fix39: CoreDisplay IOPresentment off");
-            let cd = "/Library/Preferences/com.apple.CoreDisplay";
-            self.defaults(cd, "useIOP", Value::Boolean(false))?;
-            self.defaults(cd, "useIOP_onIG", Value::Boolean(false))?;
-            self.t.chmod(&format!("{cd}.plist"), 0o644);
-            self.t.chown(&format!("{cd}.plist"), 0, 0);
-        }
+        self.public_folder_share(&n, &u, &real, &uuid)?;
 
         // At the login window nobody's session is open, so there is nothing to lock, and its saver is Apple's video, which
         // keeps two cores busy without a GPU. In a session the saver stays on, it is the only idle lock.
@@ -742,8 +861,13 @@ impl Applier {
             say("fix65: com.apple.WindowServer.plist is missing, skipped");
         }
 
-        say("== fix67: Installer Progress off");
-        self.off(&format!("{ld}/com.apple.InstallerProgress.plist"))?;
+        // started at boot, its window stayed in front of the login. The service has to be there all the same: Setup Assistant
+        // crashes without it, and Migration Assistant then restarts the machine
+        say("== fix67: Installer Progress only on demand");
+        let ip = format!("{ld}/com.apple.InstallerProgress.plist");
+        if self.t.is_file(&ip) {
+            self.edit(&ip, |d| pl::remove_key(d, "RunAtLoad"))?;
+        }
 
         // installed systems stop at the login window; autologin is only for test VMs (--test-autologin)
         if pay.join("creds/kcpassword").is_file() {
@@ -801,7 +925,7 @@ impl Applier {
 
         say("== fix93/fix273f/fix273g: UserAccountUpdater plugins that never return");
         self.t.mkdir_p(&format!("{cs}/UAUPlugins.off"))?;
-        for b in ["ScreenTimeUAU", "CalendarMigrationUserAccountUpdaterPlugin", "MiniLauncherPlugin"] {
+        for b in ["ScreenTimeUAU", "CalendarMigrationUserAccountUpdaterPlugin"] {
             let bp = format!("{cs}/UAUPlugins/{b}.bundle");
             if self.t.is_dir(&bp) {
                 self.t.mv(&bp, &format!("{cs}/UAUPlugins.off/"))?;
@@ -809,30 +933,19 @@ impl Applier {
             }
         }
 
-        say("== fix104: BTAudioHALPlugin");
-        self.t.mkdir_p("/usr/local/disabled")?;
-        let mut found = Vec::new();
-        for start in ["/System/Library/Audio", "/Library/Audio"] {
-            self.find_bt(start, 0, &mut found);
-        }
-        for f in found {
-            if !self.t.lexists(&f) {
-                continue; // an ancestor already went
+        // The installer has asked the first user already. Only them: a user added later gets Apple's Setup Assistant.
+        // .skipbuddy is Apple's own way to leave one account out. MiniBuddyLaunch = false in the user's preferences
+        // isn't one: at the first login the login window's plugin sees a new account and sets it to true.
+        say("== fix105/fix273g: .skipbuddy for the first user");
+        self.t.mkdir_p(&uh)?;
+        self.t.write_bytes(&format!("{uh}/.skipbuddy"), b"", 0o600, 501, Some(20))?;
+        let llp = format!("{ll}.plist");
+        if self.t.is_file(&llp) {
+            if self.edit(&llp, |d| pl::remove_key(d, "MiniBuddyLaunch"))? {
+                say("removed a stale MiniBuddyLaunch for everybody");
             }
-            match self.t.mv(&f, "/usr/local/disabled/") {
-                Ok(_) => say(&format!("moved {}", rel(&f))),
-                Err(e) => eprintln!("warning: moving {f}: {e:#}"),
-            }
+            self.t.chmod(&llp, 0o600);
         }
-
-        say("== fix105/fix273g: MiniBuddyLaunch = false");
-        self.t.mkdir_p(&format!("{uh}/Library/Preferences"))?;
-        let uhl = format!("{uh}/Library/Preferences/com.apple.loginwindow");
-        self.defaults(&uhl, "MiniBuddyLaunch", Value::Boolean(false))?;
-        self.defaults(ll, "MiniBuddyLaunch", Value::Boolean(false))?;
-        self.t.chown(&format!("{uhl}.plist"), 501, 20);
-        self.t.chmod(&format!("{uhl}.plist"), 0o600);
-        self.t.chmod(&format!("{ll}.plist"), 0o600);
 
         say("== fix273h..wv: m27aot builds of the 27.3 arm64e-only binaries");
         self.t.mkdir_p("/usr/local/aot")?;
@@ -866,7 +979,7 @@ impl Applier {
         if self.t.lexists(f) {
             self.t.mv(f, &format!("{f}.real"))?;
         }
-        self.t.write_bytes(f, FEATUREFLAGS.as_bytes(), 0o755, 0, Some(0))?;
+        self.t.write_bytes(f, FEATUREFLAGS.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
 
         say("== fix273wn: wallpaper = Golden Gate still");
         let s = format!("{uh}/Library/Application Support/com.apple.wallpaper/Store");
@@ -878,6 +991,15 @@ impl Applier {
         let s = "/Library/User Template/Non_localized/Library/Application Support/com.apple.wallpaper/Store";
         self.t.mkdir_p(s)?;
         self.t.write_bytes(&format!("{s}/Index.plist"), &idx, 0o644, 0, Some(0))?;
+        self.helper_dir()?;
+        for (np, text) in [("/Library/Anathema/anathema-wallpaper.js", WALLPAPER_JS), ("/System/Library/LaunchAgents/net.summyt.anathema.wallpaper.plist", WALLPAPER_PLIST)] {
+            self.t.write_bytes(np, text.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+            say(&format!("installed {}", rel(np)));
+        }
+        if self.t.exists(LOGIN_JPEG) {
+            self.t.symlink(LOGIN_PICTURE, LOGIN_JPEG)?;
+            say("the login window's picture: the JPEG");
+        }
 
         say("== fix273t: the home belongs to the user; container roots exist");
         // the folders macOS copies from its user template into a new home. The login makes Desktop, Documents and Downloads
@@ -921,7 +1043,7 @@ impl Applier {
         // With nobody behind its name, Safari and System Settings ask about 10 times a second how far the scan is, and
         // log every try. The stub can't start an update: see its source.
         for (p, b, mode) in [
-            ("/usr/local/sbin/anathema-sustub".to_string(), SUSTUB, 0o755),
+            ("/Library/Anathema/anathema-sustub".to_string(), SUSTUB, 0o755),
             (format!("{ld}/com.anathema.sustub.plist"), SUSTUB_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
         ] {
             self.t.write_bytes(&p, b, mode, 0, Some(0))?;
@@ -929,14 +1051,25 @@ impl Applier {
         }
         say("updates blocked");
 
+        // Apple's window leads through a licence to a package that Installer refuses on Intel: see cltnote.c
+        say("== Command Line Tools: a notice, not an offer");
+        self.off(&format!("{la}/com.apple.dt.CommandLineTools.installondemand.plist"))?;
+        for (p, b, mode) in [
+            ("/Library/Anathema/anathema-cltnote".to_string(), CLTNOTE, 0o755),
+            (format!("{la}/com.anathema.cltnote.plist"), CLTNOTE_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
+        ] {
+            self.t.write_bytes(&p, b, mode, 0, Some(0))?;
+            say(&format!("installed {}", rel(&p)));
+        }
+
         say("== networking: NECP management drop off");
-        self.t.mkdir_p("/Library/LaunchDaemons")?;
-        let np = "/Library/LaunchDaemons/com.anathema.necp.plist";
+        self.t.mkdir_p("/System/Library/LaunchDaemons")?;
+        let np = "/System/Library/LaunchDaemons/com.anathema.necp.plist";
         self.t.write_bytes(np, NECP, 0o644, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
 
         say("== networking: network services for new Ethernet ports");
-        let np = "/Library/LaunchDaemons/com.anathema.netdetect.plist";
+        let np = "/System/Library/LaunchDaemons/com.anathema.netdetect.plist";
         self.t.write_bytes(np, NETDETECT, 0o644, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
 
@@ -953,10 +1086,12 @@ impl Applier {
         self.t.write_bytes(&format!("{ff}/GenerativeLearningPlatform.plist"), HYBRIDSEARCH, 0o644, 0, Some(0))?;
         say(&format!("installed {}/GenerativeLearningPlatform.plist", rel(ff)));
 
-        say("== fix273ksa: Keyboard Setup Assistant can't start");
-        let ksa = format!("{cs}/KeyboardSetupAssistant.app");
-        if self.t.is_dir(&ksa) {
-            self.t.mv(&ksa, &format!("{ksa}.disabled-by-anathema"))?;
+        // the app itself stays: Change Keyboard Type in System Settings opens it. See guest/apply.sh.
+        say("== fix273ksa: Keyboard Setup Assistant doesn't open by itself");
+        self.defaults(ll, KSA_SWITCH, Value::Boolean(true))?;
+        self.t.chmod(&format!("{ll}.plist"), 0o644);
+        if self.t.is_dir(KSA_OFF) && !self.t.is_dir(KSA) {
+            self.t.mv(KSA_OFF, KSA)?;
         }
         say(&format!("KeyboardSetupAssistant: {}", self.t.list(&cs).into_iter().filter(|x| x.starts_with("KeyboardSetupAssistant.app")).collect::<Vec<_>>().join(" ")));
 
@@ -968,7 +1103,6 @@ impl Applier {
             "com.apple.findmy.findmylocateagent",
             "com.apple.icloud.searchpartyuseragent",
             "com.apple.SoftwareUpdateNotificationManager",
-            "com.apple.AirPlayUIAgent",
             "com.apple.sirittsd",
             "com.apple.mobilerepaird",
         ] {
@@ -1038,29 +1172,58 @@ impl Applier {
         let vm = pay.join("vm");
         if vm.join("nocry-adbd").is_file() {
             say("== test vm: boot marker, nocry-adbd (unauthenticated root shell)");
-            self.t.mkdir_p("/usr/local/sbin")?;
-            self.inst(&vm.join("nocry-adbd"), "/usr/local/sbin/nocry-adbd", 0o755, 0, 0)?;
+            self.helper_dir()?;
+            self.inst(&vm.join("nocry-adbd"), "/Library/Anathema/nocry-adbd", 0o755, 0, 0)?;
             for p in ["com.anathema.bootmark.plist", "com.anathema.nocry-adbd.plist"] {
                 self.inst(&vm.join(p), &format!("/Library/LaunchDaemons/{p}"), 0o644, 0, 0)?;
             }
         }
 
-        // the Metal layer: the Vulkan package (Venus, lavapipe, the Khronos loader and its manifests in
-        // /usr/local/share/vulkan, where the loader looks) and the Metal bundle, root-owned
+        // the Metal layer: the Vulkan package (Venus, lavapipe, the Khronos loader) and the Metal bundle, root-owned
         let gpu = pay.join("gpu");
         if gpu.join("vulkan.tar").is_file() {
             say("== metal: the Vulkan package and the Metal layer (AnathemaMetal.bundle)");
-            let n = self.untar_root(&gpu.join("vulkan.tar"))?;
-            say(&format!("metal: {n} entries of the Vulkan package"));
             let b = gpu.join("AnathemaMetal.bundle");
-            let dir = "/System/Library/Extensions/AnathemaMetal.bundle";
+            let mark = metal_mark(&b.join("Contents/Info.plist"))?;
+            // never into a folder that is already there: its files would become root's, and so trusted, whoever made them
+            for d in metal_folders(&mark) {
+                ensure!(!self.t.lexists(&d), "{d} is already there");
+            }
+            self.t.mkdir_p("/Library/Anathema")?;
+            self.t.chmod("/Library/Anathema", 0o755);
+            self.t.chown("/Library/Anathema", 0, 0);
+            let n = self.untar_root(&gpu.join("vulkan.tar"), &mark)?;
+            say(&format!("metal: {n} entries of the Vulkan package"));
+            // the drivers of real cards, where the collection has their kext: beside the others, each with a manifest of its own
+            let mut drivers = vec!["virtio", "lvp"];
+            for (tar, driver, what) in [("nvk.tar", "nouveau", "NVIDIA's Vulkan driver (NVK)"), ("hasvk.tar", "intel_hasvk", "the HD 4600's Vulkan driver (hasvk)"), ("radv.tar", "radeon", "the Radeon's Vulkan driver (RADV)")] {
+                if gpu.join(tar).is_file() {
+                    let n = self.untar_root(&gpu.join(tar), &mark)?;
+                    say(&format!("metal: {n} entries of {what}"));
+                    drivers.push(driver);
+                }
+            }
+            let dir = &metal_bundle(&mark);
             let mut files = Vec::new();
             files_under(&b, "", &mut files)?;
-            for r in files {
+            for r in files.into_iter().filter(|r| !r.starts_with(&format!("{METAL_JOB_DIR}/"))) {
                 let exec = r.starts_with("Contents/MacOS/") || r.ends_with(".dylib");
                 self.t.place(&format!("{dir}/{r}"), if exec { 0o755 } else { 0o644 }, 0, Some(0), Content::Copy(b.join(&r)))?;
             }
             self.t.chown_r(dir, 0, 0);
+            let job = b.join(METAL_JOB_DIR);
+            let to = format!("/Library/Anathema/Metal-{mark}");
+            self.t.mkdir_p("/System/Library/LaunchDaemons")?;
+            for (f, to, mode) in [(METAL_JOB, format!("{to}/{METAL_JOB}"), 0o755), (METAL_LIST, format!("{to}/{METAL_LIST}"), 0o644), (METAL_PLIST, format!("/System/Library/LaunchDaemons/{METAL_PLIST}"), 0o644)] {
+                ensure!(job.join(f).is_file(), "the Metal layer is not whole: {METAL_JOB_DIR}/{f} is missing");
+                self.t.place(&to, mode, 0, Some(0), Content::Copy(job.join(f)))?;
+            }
+            for d in [to, format!("/Library/Anathema/Shaders-{mark}")] {
+                self.t.mkdir_p(&d)?;
+                self.t.chmod(&d, 0o755);
+                self.t.chown(&d, 0, 0);
+            }
+            self.metal_check(&mark, &drivers)?;
         }
 
         // firmware the person fetched under its maker's licence (anathema-core firmware): the drivers read it from there
@@ -1084,9 +1247,73 @@ impl Applier {
         Ok(())
     }
 
-    /// A tar (ustar, GNU long names) unpacked at /: files and directories root:wheel with the archive's modes,
-    /// symbolic links as they are. The number of entries.
-    fn untar_root(&mut self, tar: &Path) -> Result<usize> {
+    /// Where root's own programs live: a folder only root can write, its parents too. Not under /usr/local, which
+    /// Homebrew hands to the user.
+    fn helper_dir(&mut self) -> Result<()> {
+        let d = "/Library/Anathema";
+        self.t.mkdir_p(d)?;
+        self.t.chown(d, 0, 0);
+        self.t.chmod(d, 0o755);
+        Ok(())
+    }
+
+    /// The Metal layer takes a driver only from a place that nobody but root can write, and AnathemaAccel turns Metal
+    /// off when a part is missing: a wrong owner or mode here would be a system that draws in software and says so
+    /// only in its log.
+    fn metal_check(&self, mark: &str, drivers: &[&str]) -> Result<()> {
+        let lib = format!("{}/lib", vulkan_folder(mark));
+        let bundle = format!("{}/Contents", metal_bundle(mark));
+        let mut files = vec![format!("{bundle}/MacOS/AnathemaMetalGate"), format!("{bundle}/Frameworks/libanametal.dylib")];
+        files.extend(drivers.iter().map(|d| format!("{lib}/libvulkan_{d}.dylib")));
+        // the layer looks into the one folder built into it: drivers anywhere else are as good as none
+        let layer = self.t.read(&files[1]).with_context(|| format!("the Metal layer is not whole: {} is missing", files[1]))?;
+        ensure!(layer.windows(lib.len()).any(|w| w == lib.as_bytes()), "the Metal layer doesn't look for its Vulkan drivers in {lib}, where they are: it is of another build");
+        files.extend(self.t.list(&lib).into_iter().filter(|n| n.starts_with("libvulkan_") && n.ends_with(".dylib")).map(|n| format!("{lib}/{n}")));
+        let shaders = format!("/Library/Anathema/Shaders-{mark}");
+        ensure!(self.t.is_dir(&shaders) && self.t.list(&shaders).is_empty(), "{shaders} is not an empty folder");
+        files.extend([format!("/Library/Anathema/Metal-{mark}/{METAL_JOB}"), format!("/Library/Anathema/Metal-{mark}/{METAL_LIST}"), format!("/System/Library/LaunchDaemons/{METAL_PLIST}"), shaders.clone()]);
+        // everything beside the drivers too: sandboxed programs read here, and only root may decide what
+        let mut within = vec![metal_bundle(mark)];
+        while let Some(p) = within.pop() {
+            let m = self.t.meta(&p);
+            let link = self.t.resolve(&p, true) != p; // a link's own mode says nothing, and the walk doesn't follow it
+            ensure!(m.uid == 0 && (link || m.mode & 0o6022 == 0), "{p} (owner {}, mode {:o}) must be root's alone, sandboxed programs read it", m.uid, m.mode & 0o7777);
+            if !link && self.t.is_dir(&p) {
+                within.extend(self.t.list(&p).into_iter().map(|n| format!("{p}/{n}")));
+            }
+        }
+        for f in &files {
+            ensure!(self.t.is_file(f) || *f == shaders, "the Metal layer is not whole: {f} is missing");
+            let mut p = f.as_str();
+            loop {
+                ensure!(self.t.resolve(p, true) == p, "{p} is a link: the Metal layer would not use {f}");
+                let m = self.t.meta(p);
+                ensure!(m.uid == 0 && m.mode & 0o022 == 0, "{p} (owner {}, mode {:o}) can be written by others than root: the Metal layer would not use {f}", m.uid, m.mode & 0o7777);
+                if p == "/" {
+                    break;
+                }
+                p = &p[..p.rfind('/').unwrap_or(0).max(1)]; // the root itself too, the layer looks at it
+            }
+        }
+        Ok(())
+    }
+
+    /// The Metal layer's drivers, whose packages name their folder without a mark (they are made once and carried from
+    /// release to release): unpacked as untar_at, into the layer's bundle. The folder's name also stands
+    /// in links and in manifests. What the packages have in /usr/local, links and manifests with which any program's copy of
+    /// Khronos' loader finds the drivers, is left out: nothing we ship uses it, and an update leaves the names of a folder
+    /// there that the next one deletes. A test names its driver with VK_DRIVER_FILES.
+    fn untar_root(&mut self, tar: &Path, mark: &str) -> Result<usize> {
+        const DIR: &str = "/Library/Anathema/Vulkan";
+        let to = vulkan_folder(mark);
+        let marked = |s: &str| if s == DIR { to.clone() } else { s.replace(&format!("{DIR}/"), &format!("{to}/")) };
+        // the packages' test programs: nothing we ship starts them, and sandboxed programs can read what lies here
+        self.untar_at(tar, &marked, &format!("{to}/bin"))
+    }
+
+    /// A tar (ustar, GNU long names) unpacked at /, with `name` applied to every name, link target and .json: files and directories root:wheel with the archive's modes,
+    /// symbolic links as they are; nothing below /usr/local, nor `without`. The number of entries.
+    fn untar_at(&mut self, tar: &Path, name_of: &dyn Fn(&str) -> String, without: &str) -> Result<usize> {
         let d = fs::read(tar).with_context(|| format!("reading {}", tar.display()))?;
         let oct = |b: &[u8]| -> Result<u64> {
             let s = std::str::from_utf8(b)?.trim_matches(|c: char| c == '\0' || c == ' ');
@@ -1104,7 +1331,10 @@ impl Applier {
                 None if &h[257..262] == b"ustar" && h[345] != 0 => format!("{}/{}", cstr(&h[345..500]), cstr(&h[..100])),
                 None => cstr(&h[..100]),
             };
-            let p = format!("/{}", name.trim_start_matches("./").trim_end_matches('/'));
+            let p = name_of(&format!("/{}", name.trim_start_matches("./").trim_end_matches('/')));
+            if h[156] != b'L' && (p.starts_with("/usr/local/") || Path::new(&p).starts_with(without)) {
+                continue;
+            }
             let mode = (oct(&h[100..108])? & 0o7777) as u32;
             match h[156] {
                 b'L' => long = Some(cstr(body)),
@@ -1115,9 +1345,13 @@ impl Applier {
                     self.t.chown(&p, 0, 0);
                 }
                 b'5' => {}
-                b'2' => self.t.symlink(&p, &cstr(&h[157..257]))?,
+                b'2' => self.t.symlink(&p, &name_of(&cstr(&h[157..257])))?,
                 b'0' | 0 => {
-                    self.t.place(&p, mode, 0, Some(0), Content::Bytes(body.to_vec()))?;
+                    let body = match std::str::from_utf8(body) {
+                        Ok(s) if p.ends_with(".json") => name_of(s).into_bytes(),
+                        _ => body.to_vec(),
+                    };
+                    self.t.place(&p, mode, 0, Some(0), Content::Bytes(body))?;
                 }
                 t => bail!("{}: tar entry type {:?} is not unpacked here", tar.display(), t as char),
             }
@@ -1201,7 +1435,7 @@ impl Applier {
         if self.t.key_exists(&key) {
             let bytes = self.t.read(&driver)?;
             self.t.write_bytes("/Library/Anathema/anathema-driver", &bytes, 0o755, 0, Some(0))?;
-            self.t.write_bytes("/Library/LaunchDaemons/net.summyt.anathema.driver.plist", DRIVER_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+            self.t.write_bytes("/System/Library/LaunchDaemons/net.summyt.anathema.driver.plist", DRIVER_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
             for d in ["/usr/local", "/usr/local/bin"] {
                 self.t.mkdir_p(d)?;
                 self.t.chown(d, 0, 0);
@@ -1222,7 +1456,7 @@ impl Applier {
             }
         }
         self.t.write_bytes("/Library/Anathema/install.json", info.as_bytes(), 0o644, 0, Some(0))?;
-        self.t.write_bytes("/Library/LaunchDaemons/net.summyt.anathema.updater.plist", UPDATER_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+        self.t.write_bytes("/System/Library/LaunchDaemons/net.summyt.anathema.updater.plist", UPDATER_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
         say("installed Applications/Anathema.app, install.json and the updater daemon");
         Ok(())
     }
@@ -1269,23 +1503,6 @@ impl Applier {
     fn read_dict(&self, p: &str) -> Result<Value> {
         let bytes = self.t.read(p)?;
         Ok(pl::load(&bytes).with_context(|| format!("parsing {p}"))?.0)
-    }
-
-    /// `find START -maxdepth 4 -name 'BTAudioHALPlugin*'`: START is depth 0, symlinks are not followed
-    fn find_bt(&self, p: &str, depth: u32, out: &mut Vec<String>) {
-        let key = self.t.resolve(p, false);
-        if !self.t.key_exists(&key) {
-            return;
-        }
-        if basename(&key).starts_with("BTAudioHALPlugin") {
-            out.push(key.clone());
-        }
-        let is_dir = self.t.key_is_dir(&key);
-        if is_dir && depth < 4 {
-            for n in self.t.list(&key) {
-                self.find_bt(&join(&key, &n), depth + 1, out);
-            }
-        }
     }
 }
 

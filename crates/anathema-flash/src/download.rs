@@ -50,11 +50,17 @@ fn local_dir(base: &str) -> PathBuf {
     PathBuf::from(base.strip_prefix("file://").unwrap_or(base))
 }
 
+/// How long an answer may stand still: for each wait, not for a whole download, so a slow line that moves is left alone.
+/// Nothing ever tells a connection that its network went away.
+const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+/// Attempts in a row that bring nothing before the download gives up.
+const ATTEMPTS: u32 = 4;
+
 fn client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .user_agent("anathema-flash")
         .connect_timeout(Duration::from_secs(20))
-        .timeout(None)
+        .timeout(SILENCE)
         .build()
         .map_err(|e| format!("starting the download: {e}"))
 }
@@ -227,6 +233,13 @@ pub struct Fetched {
     pub needs: Needs,
 }
 
+const THROWN_AWAY: &str = "the download does not match the signed checksum, so it was thrown away. Try again";
+
+/// Whether `error` is from a download that was deleted, so that nothing of it is left to continue.
+pub fn was_thrown_away(error: &str) -> bool {
+    error == THROWN_AWAY
+}
+
 /// Signed sums, then the image into `cache` (reused when its hash already matches), then the check against the sums.
 pub fn fetch(src: &Source, cache: &Path, out: &mut dyn Sink) -> Result<Fetched, String> {
     fetch_with_key(src, cache, out, &sums::embedded_key())
@@ -268,7 +281,7 @@ pub fn fetch_with_key(src: &Source, cache: &Path, out: &mut dyn Sink, key: &ed25
     })?;
     if have != want {
         let _ = fs::remove_file(&part);
-        return Err("the download does not match the signed checksum, so it was thrown away. Try again".into());
+        return Err(THROWN_AWAY.into());
     }
     fs::rename(&part, &target).map_err(|e| format!("saving the image: {e}"))?;
     Ok(Fetched { path: target, sha256: want, version: src.version.clone(), needs: Needs::default() })
@@ -283,27 +296,70 @@ fn download_part(src: &Source, part: &Path, out: &mut dyn Sink) -> Result<(), St
         let start = if have <= total { have } else { 0 };
         f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
         let w = open_part(part, start)?;
-        return copy_with_progress(&mut f, w, start, total, out);
+        return copy_with_progress(&mut f, w, start, total, out).map_err(Cut::text);
     }
     let url = format!("{}{}", src.base, src.image);
     let c = client()?;
-    let mut req = c.get(&url);
+    // counted against the most there ever was: a server that always sends from the start brings back the same bytes for ever
+    let (mut have, mut best, mut failed) = (have, have, 0);
+    loop {
+        let e = match attempt(&c, &url, have, part, out) {
+            Ok(()) => return Ok(()),
+            Err(Cut::Final(e)) => return Err(e),
+            Err(Cut::Network(e)) => e,
+        };
+        let now = part.metadata().map(|m| m.len()).unwrap_or(0);
+        failed = if now > best { 1 } else { failed + 1 };
+        best = best.max(now);
+        have = now;
+        if failed >= ATTEMPTS {
+            return Err(e);
+        }
+        out.emit(Event::Log(format!("{e}. Going on from byte {have}")));
+        std::thread::sleep(if cfg!(test) { Duration::from_millis(1) } else { Duration::from_secs(1 << failed) });
+    }
+}
+
+/// Why an attempt ended early.
+enum Cut {
+    /// asked again, the same may work
+    Network(String),
+    Final(String),
+}
+
+impl Cut {
+    fn text(self) -> String {
+        match self {
+            Cut::Network(e) | Cut::Final(e) => e,
+        }
+    }
+}
+
+/// One request for the image from byte `have` on. What arrives stays in `part`, whatever happens.
+fn attempt(c: &reqwest::blocking::Client, url: &str, have: u64, part: &Path, out: &mut dyn Sink) -> Result<(), Cut> {
+    let mut req = c.get(url);
     if have > 0 {
         req = req.header("Range", format!("bytes={have}-"));
     }
-    let mut r = req.send().map_err(|e| format!("downloading the image: {e}"))?;
+    let mut r = req.send().map_err(|e| Cut::Network(format!("downloading the image: {e}")))?;
     let (start, total) = match r.status().as_u16() {
         206 => {
             let range = r.headers().get("content-range").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            if !range.starts_with(&format!("bytes {have}-")) {
+                // another part than the one asked for: put behind what is there it would spoil both
+                let _ = fs::remove_file(part);
+                return Err(Cut::Network(format!("downloading the image: the server sent {range:?} instead of the part from byte {have}")));
+            }
             let total = range.rsplit('/').next().and_then(|t| t.parse::<u64>().ok()).unwrap_or(have + r.content_length().unwrap_or(0));
             (have, total)
         }
         200 => (0, r.content_length().unwrap_or(0)),
         // everything already there: ask nothing more and let the checksum decide
         416 => return Ok(()),
-        s => return Err(format!("downloading the image: the server answered {s}")),
+        s @ (408 | 429 | 500..=599) => return Err(Cut::Network(format!("downloading the image: the server answered {s}"))),
+        s => return Err(Cut::Final(format!("downloading the image: the server answered {s}"))),
     };
-    let w = open_part(part, start)?;
+    let w = open_part(part, start).map_err(Cut::Final)?;
     copy_with_progress(&mut r, w, start, total, out)
 }
 
@@ -314,24 +370,24 @@ fn open_part(part: &Path, start: u64) -> Result<File, String> {
     Ok(f)
 }
 
-fn copy_with_progress(from: &mut dyn Read, mut to: File, start: u64, total: u64, out: &mut dyn Sink) -> Result<(), String> {
+fn copy_with_progress(from: &mut dyn Read, mut to: File, start: u64, total: u64, out: &mut dyn Sink) -> Result<(), Cut> {
     let mut buf = vec![0u8; 1 << 20];
     let mut done = start;
     let mut last = std::time::Instant::now();
     out.emit(Event::Progress { done, total, unit: "bytes" });
     loop {
-        let n = from.read(&mut buf).map_err(|e| format!("downloading the image: {e}"))?;
+        let n = from.read(&mut buf).map_err(|e| Cut::Network(format!("downloading the image: {e}")))?;
         if n == 0 {
             break;
         }
-        to.write_all(&buf[..n]).map_err(|e| format!("saving the image: {e}"))?;
+        to.write_all(&buf[..n]).map_err(|e| Cut::Final(format!("saving the image: {e}")))?;
         done += n as u64;
         if last.elapsed() >= Duration::from_millis(200) {
             out.emit(Event::Progress { done, total, unit: "bytes" });
             last = std::time::Instant::now();
         }
     }
-    to.sync_all().map_err(|e| format!("saving the image: {e}"))?;
+    to.sync_all().map_err(|e| Cut::Final(format!("saving the image: {e}")))?;
     out.emit(Event::Progress { done, total: total.max(done), unit: "bytes" });
     Ok(())
 }
@@ -370,7 +426,7 @@ mod tests {
             release("installer-v0.10.0", false, false),
             release("installer-v0.11.0", false, true),
             release("installer-v0.13.0-test", false, false),
-            release("system-v9.0.0", false, false),
+            release("system-update-v9.0.0", false, false),
         ];
         assert_eq!(picked(&list, "0.1.0"), Some(("0.10.0".into(), None)));
         assert_eq!(picked(&list, "0.10.0"), Some(("0.10.0".into(), None)));
@@ -382,7 +438,7 @@ mod tests {
     #[test]
     fn an_installer_far_down_the_list_is_found() {
         // 40 releases of other things come first: the old request for 30 did not reach the installer
-        let mut list: Vec<_> = (0..39).map(|i| release(&format!("system-v0.1.{i}"), false, false)).collect();
+        let mut list: Vec<_> = (0..39).map(|i| release(&format!("system-update-v0.1.{i}"), false, false)).collect();
         list.push(release("installer-v0.2.0", false, false));
         let mut asked = vec![];
         let got = all_pages(|p| {
@@ -393,7 +449,7 @@ mod tests {
         assert_eq!((got.len(), asked), (40, vec![1]));
         assert_eq!(picked(&got, "0.1.0"), Some(("0.2.0".into(), None)));
         // and on the third page
-        let full: Vec<_> = (0..PER_PAGE).map(|i| release(&format!("system-v0.1.{i}"), false, false)).collect();
+        let full: Vec<_> = (0..PER_PAGE).map(|i| release(&format!("system-update-v0.1.{i}"), false, false)).collect();
         let got = all_pages(|p| Ok(if p < 3 { full.clone() } else { list.clone() })).unwrap();
         assert_eq!(got.len(), 2 * PER_PAGE + 40);
         assert_eq!(picked(&got, "0.1.0"), Some(("0.2.0".into(), None)));
@@ -405,35 +461,35 @@ mod tests {
         include_str!("../../anathema-rootapply/src/lib.rs").split(&format!("pub const {name}: &str = \"")).nth(1).unwrap().split('"').next().unwrap()
     }
 
-    /// The release of an installer carries one version everywhere. The system it installs has its own, which is never
-    /// older, or a fresh install would be offered an older update.
+    /// A release carries one version everywhere: installers, start menu, the app and the system they install. An older
+    /// system would be offered an older update, a newer one would miss the next.
     #[test]
     fn every_part_of_the_installer_has_this_version() {
         let v = OWN_VERSION;
         let (system, listed) = (anathema_rootapply_version("SYSTEM_VERSION"), anathema_rootapply_version("FIRST_WITH_LIST"));
         let number = |v: &str| v.split('.').map(|n| n.parse::<u32>().unwrap()).collect::<Vec<_>>();
-        assert!(number(system) >= number(v), "the installed system ({system}) is older than the installer ({v})");
-        // while a release is being made the installer's number follows last; more than one step apart, and a fresh install
-        // would miss the updates in between (it was 0.2.0 beside 0.1.2)
-        assert!(system == v || number(system) == [&number(v)[..2], &[number(v)[2] + 1][..]].concat(), "the installed system ({system}) is not the installer's ({v}) nor the next one");
+        assert_eq!(system, v, "the installed system is not the installer's version");
         assert!(number(listed) <= number(system), "{listed}, {system}");
         for (file, text, line) in [
             ("linux", include_str!("../../../installers/linux/Cargo.toml"), format!("version = \"{v}\"")),
             ("macos", include_str!("../../../installers/macos/make-app.sh"), format!("VERSION=\"${{VERSION:-{v}}}\"")),
             ("windows", include_str!("../../../installers/windows/App/Anathema.App.csproj"), format!("<Version>{v}</Version>")),
+            ("windows launcher", include_str!("../../../installers/windows/Launcher/Anathema.Launcher.csproj"), format!("<Version>{v}</Version>")),
+            ("windows app without a version of its own", include_str!("../../../installers/windows/App/MainWindow.xaml.cs"), format!("return v is null ? \"{v}\" :")),
             ("windows build", include_str!("../../../installers/windows/build.ps1"), format!("[string]$Version = \"{v}\"")),
             // these read the number where it is, and have none of their own
             ("the installed system (pipeline)", include_str!("../../../tools/m27/r273/pipeline/45-companion.sh"), "\nSYSTEM_VERSION=$(sed -n 's/^pub const SYSTEM_VERSION: &str = ".into()),
             ("the floor of system updates", include_str!("../../../tools/release/system-update.sh"), "\nBOOT_FROM=$(sed -n 's/^pub const FIRST_WITH_LIST: &str = ".into()),
             ("the image from a bundle", include_str!("../../../tools/m27/gui/image/pack-from-bundle.sh"), "[ \"${release%%-*}\" = \"$want\" ] || ".into()),
             ("the release workflow", include_str!("../../../.github/workflows/installer-release.yml"), "== \"$system\" || -n ${BASH_REMATCH[2]} ]] || ".into()),
-            // the Xcode project has the number written in: change it together with SYSTEM_VERSION
-            ("the companion app", include_str!("../../../apps/companion/Anathema.xcodeproj/project.pbxproj"), format!("MARKETING_VERSION = {system};")),
             ("image", include_str!("../../../tools/m27/gui/installer/Cargo.toml"), format!("version = \"{v}\"")),
             ("image loader", include_str!("../../../tools/m27/gui/stub/Cargo.toml"), format!("version = \"{v}\"")),
         ] {
             assert!(text.contains(&line), "{file} is not {v}");
         }
+        // the Xcode project has the number written in, once for each kind of build
+        let app: Vec<_> = include_str!("../../../apps/companion/Anathema.xcodeproj/project.pbxproj").split("MARKETING_VERSION = ").skip(1).map(|t| t.split(';').next().unwrap()).collect();
+        assert!(!app.is_empty() && app.iter().all(|a| *a == v), "the companion app is {app:?}, not {v}");
     }
 
     #[test]
@@ -455,5 +511,129 @@ mod tests {
         let mut sink = Collect::default();
         download_part(&src, &part, &mut sink).unwrap();
         assert_eq!(fs::read(&part).unwrap(), data);
+    }
+
+    /// A server that gives each connection the next of these answers: the head without its first line's version, the bytes
+    /// it sends, and whether it then says nothing more without closing. Gives the Range of every request.
+    fn server(answers: Vec<(String, Vec<u8>, bool)>) -> (String, std::sync::mpsc::Receiver<String>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", l.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut open = vec![];
+            for (head, body, silent) in answers {
+                let (mut s, _) = l.accept().unwrap();
+                let (mut req, mut b) = (vec![], [0u8; 1]);
+                while !req.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
+                    req.push(b[0]);
+                }
+                let req = String::from_utf8_lossy(&req).to_lowercase();
+                let _ = tx.send(req.lines().find_map(|l| l.strip_prefix("range: ")).unwrap_or("").to_string());
+                let _ = s.write_all(format!("HTTP/1.1 {head}\r\nconnection: close\r\n\r\n").as_bytes()).and_then(|_| s.write_all(&body));
+                if silent {
+                    open.push(s);
+                }
+            }
+            std::thread::sleep(SILENCE * 10);
+        });
+        (base, rx)
+    }
+
+    fn get(base: String, start: &[u8]) -> (Result<(), String>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("a.img.part");
+        if !start.is_empty() {
+            fs::write(&part, start).unwrap();
+        }
+        let src = Source { base, version: "0.1.0".into(), image: "a.img".into() };
+        let r = download_part(&src, &part, &mut Collect::default());
+        (r, fs::read(&part).unwrap_or_default())
+    }
+
+    /// The network goes away without a word: it was waited for without an end.
+    #[test]
+    fn a_silent_or_broken_connection_goes_on_where_it_stopped() {
+        let (base, asked) = server(vec![
+            ("200 OK\r\ncontent-length: 10".into(), b"abcd".to_vec(), true),
+            ("503 Busy\r\ncontent-length: 0".into(), vec![], false),
+            ("206 Partial Content\r\ncontent-range: bytes 4-9/10\r\ncontent-length: 6".into(), b"ef".to_vec(), false),
+            ("206 Partial Content\r\ncontent-range: bytes 6-9/10\r\ncontent-length: 4".into(), b"ghij".to_vec(), false),
+        ]);
+        let t = std::time::Instant::now();
+        let (r, got) = get(base, b"");
+        r.unwrap();
+        assert_eq!(got, b"abcdefghij");
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["", "bytes=4-", "bytes=4-", "bytes=6-"]);
+        assert!(t.elapsed() < SILENCE * 5, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn it_gives_up_in_the_end_and_at_once_when_the_file_is_not_there() {
+        let (base, asked) = server((0..9).map(|_| ("503 Busy\r\ncontent-length: 0".into(), vec![], false)).collect());
+        let (r, got) = get(base, b"abc");
+        assert!(r.unwrap_err().contains("503"));
+        assert_eq!((got.as_slice(), asked.try_iter().count()), (&b"abc"[..], ATTEMPTS as usize), "what was there is kept");
+        let (base, asked) = server((0..9).map(|_| ("404 Not Found\r\ncontent-length: 0".into(), vec![], false)).collect());
+        assert!(get(base, b"").0.unwrap_err().contains("404"));
+        assert_eq!(asked.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn another_part_than_the_one_asked_for_is_not_taken() {
+        let (base, asked) = server(vec![
+            ("206 Partial Content\r\ncontent-range: bytes 0-9/10\r\ncontent-length: 10".into(), b"abcdefghij".to_vec(), false),
+            ("200 OK\r\ncontent-length: 10".into(), b"abcdefghij".to_vec(), false),
+        ]);
+        let (r, got) = get(base, b"abc");
+        r.unwrap();
+        assert_eq!(got, b"abcdefghij");
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["bytes=3-", ""]);
+    }
+
+    /// Such a server sends from the start each time, and the line breaks sooner or later: that is no progress.
+    #[test]
+    fn the_same_bytes_again_are_no_progress() {
+        let (base, asked) = server((0..12).map(|i| ("200 OK\r\ncontent-length: 10".into(), b"abcdefg"[..if i % 2 == 0 { 7 } else { 3 }].to_vec(), false)).collect());
+        assert!(get(base, b"").0.is_err());
+        assert_eq!(asked.try_iter().count(), ATTEMPTS as usize);
+    }
+
+    /// However often the line breaks: each time some more arrives.
+    #[test]
+    fn a_line_that_breaks_all_the_time_gets_there() {
+        let whole = b"abcdefghij";
+        let (base, asked) = server((0..10).map(|i| (format!("206 Partial Content\r\ncontent-range: bytes {i}-9/10\r\ncontent-length: {}", 10 - i), whole[i..=i].to_vec(), false)).collect());
+        let (r, got) = get(base, b"");
+        r.unwrap();
+        assert_eq!((got.as_slice(), asked.try_iter().count()), (&whole[..], 10));
+    }
+
+    /// The PC went down between the last byte and the check: there is nothing left to ask for.
+    #[test]
+    fn a_part_that_is_whole_already_is_enough() {
+        let (base, _asked) = server(vec![("416 Range Not Satisfiable\r\ncontent-range: bytes */10\r\ncontent-length: 0".into(), vec![], false)]);
+        let (r, got) = get(base, b"abcdefghij");
+        r.unwrap();
+        assert_eq!(got, b"abcdefghij");
+    }
+
+    /// Longer in all than any wait may be, but it never stands still.
+    #[test]
+    fn a_slow_line_is_left_alone() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            drop(l); // a second request finds nobody
+            let _ = s.read(&mut [0; 4096]);
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n").unwrap();
+            for b in b"abcdefghij" {
+                std::thread::sleep(SILENCE * 3 / 10);
+                s.write_all(&[*b]).unwrap();
+            }
+        });
+        let (r, got) = get(base, b"");
+        r.unwrap();
+        assert_eq!(got, b"abcdefghij");
     }
 }

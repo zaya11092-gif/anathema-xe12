@@ -100,6 +100,7 @@ struct IORegistryEntry : OSObject {
     OSIterator *getChildIterator(const IORegistryPlane *) { auto *i = new OSIterator; i->a = children; return i; }
     IORegistryEntry *copyParentEntry(const IORegistryPlane *) { return nullptr; }
     template <class K, class V> void setProperty(K, V) {}
+    template <class K> void setProperty(K, unsigned long long, unsigned) {}
     template <class K> OSObject *getProperty(K) const { return line ? const_cast<IORegistryEntry *>(this) : nullptr; }
 #endif
     bool line;                  // it has properties: an interrupt

@@ -31,7 +31,12 @@ public struct DriverState: Decodable, Sendable, Equatable {
         public var reason: String?
         public var running: Bool
         public var since: String?
+        /// Whether a part of this PC is using it. Nil when that isn't known.
+        public var inUse: Bool?
+        /// Who runs the part in this start: this driver, or the one it was to stand in for.
+        public var deviceHas: Holder?
     }
+    public struct Holder: Decodable, Sendable, Equatable { public var id, name: String }
     public struct BuiltIn: Decodable, Sendable, Equatable {
         public var id, name, version: String
         public var inUse: Bool?
@@ -41,7 +46,24 @@ public struct DriverState: Decodable, Sendable, Equatable {
         public var n: Int
         public var code: String
         public var id, name: String?
+        /// The names of the others the same happened to. Absent when there are none.
+        public var more: [String]?
     }
+    /// What this start does without, because starts before it went wrong.
+    public struct LeftOut: Decodable, Sendable, Equatable {
+        /// `once`, `stay` (until somebody turns them on), `panics`, `was`, or `twice` (only those in `off` are out).
+        public var why: String
+        public var drivers: [String]
+        /// Those that macOS stopped with twice in a row: out until somebody turns them on.
+        public var off: [String]?
+        /// The names of the drivers a person added.
+        public var added: [String]?
+        public var new: Bool?
+        /// They were turned on again, from the next restart.
+        public var back: Bool?
+    }
+    /// A new driver of Anathema that is out of the collection because the starts it was tried in failed.
+    public struct TurnedOff: Decodable, Sendable, Equatable { public var id, name: String }
     public var v: Int
     public var ready: Bool
     public var whyNot: String?
@@ -49,13 +71,26 @@ public struct DriverState: Decodable, Sendable, Equatable {
     public var thisStart: String?
     public var drivers: [Added]
     public var notice: Notice?
+    /// The start the service wrote this in.
+    public var session: String?
     public var builtin: [BuiltIn]?
+    public var leftOut: LeftOut?
+    /// Drivers of Anathema that are turned off because the last starts failed.
+    public var turnedOff: [TurnedOff]?
+    /// One more start with them is set up.
+    public var retryWaits: Bool?
 
     /// The state inside the answer to `try`, `keep`, `remove` or `cancel`.
     public static func parse(answer: Data) -> DriverState? {
         guard let said = try? JSONSerialization.jsonObject(with: answer) as? [String: Any], let state = said["state"] as? [String: Any],
               let data = try? JSONSerialization.data(withJSONObject: state) else { return nil }
         return parse(data)
+    }
+
+    /// The driver that waited to be tried and that the answer to `try` says was pushed out, if one was.
+    public static func replacedWaiting(answer: Data) -> String? {
+        let said = try? JSONSerialization.jsonObject(with: answer) as? [String: Any]
+        return (said?["replaced_waiting"] as? String).map(shown)
     }
 
     /// Nil for anything but a whole answer of version 1.
@@ -65,11 +100,18 @@ public struct DriverState: Decodable, Sendable, Equatable {
             var d = $0; d.name = shown(d.name); d.version = shown(d.version); d.file = shown(d.file)
             let signer = d.maker?.signer.map(shown)
             d.maker?.signer = signer
+            let holder = d.deviceHas.map { Holder(id: $0.id, name: shown($0.name)) }
+            d.deviceHas = holder
             return d
         }
         state.builtin = state.builtin?.map { var b = $0; b.name = shown(b.name); b.version = shown(b.version); return b }
         let noticed = state.notice?.name.map(shown)
         state.notice?.name = noticed
+        state.turnedOff = state.turnedOff?.map { var l = $0; l.name = shown(l.name); return l }
+        let others = state.notice?.more?.map(shown)
+        state.notice?.more = others
+        let sitting = state.leftOut?.added?.map(shown)
+        state.leftOut?.added = sitting
         return state
     }
 }
@@ -89,6 +131,26 @@ public struct DriverCheck: Decodable, Sendable, Equatable {
     public var device: String?
     public var warnings: [String]
     public var size: Int64?
+
+    private enum CodingKeys: String, CodingKey { case sha256, drivers, maker, refused, replaces, fitsThisPc, device, warnings, size }
+
+    /// Of a file that could not even be unpacked the service says only why. Every other answer has to be whole.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let refused = try c.decodeIfPresent(DriverRefused.self, forKey: .refused)
+        self.refused = refused
+        func value<T: Decodable>(_ key: CodingKeys, unread: T) throws -> T {
+            refused == nil ? try c.decode(T.self, forKey: key) : try c.decodeIfPresent(T.self, forKey: key) ?? unread
+        }
+        sha256 = try value(.sha256, unread: "")
+        drivers = try value(.drivers, unread: [])
+        maker = try value(.maker, unread: DriverMaker(anathema: false, signer: nil))
+        replaces = try value(.replaces, unread: [])
+        fitsThisPc = try value(.fitsThisPc, unread: "unknown")
+        warnings = try value(.warnings, unread: [])
+        device = try c.decodeIfPresent(String.self, forKey: .device)
+        size = try c.decodeIfPresent(Int64.self, forKey: .size)
+    }
 
     public static func parse(_ data: Data) -> DriverCheck? {
         guard var check = try? DriverService.decoder.decode(DriverCheck.self, from: data) else { return nil }
@@ -122,14 +184,20 @@ public final class DriverCall: @unchecked Sendable {
     private let lock = NSLock()
     private var socket: Int32 = -1
     private var cancelled = false
+    private var stop: (() -> Void)?
 
     public init() {}
     func took(_ fd: Int32) -> Bool { lock.withLock { socket = fd; return !cancelled } }
-    func done() { lock.withLock { socket = -1 } }
+    /// A program instead of a connection. False when it was given up before.
+    func began(_ stop: @escaping () -> Void) -> Bool {
+        lock.withLock { if cancelled { stop() } else { self.stop = stop }; return !cancelled }
+    }
+    func done() { lock.withLock { socket = -1; stop = nil } }
     public func cancel() {
         lock.withLock {
             cancelled = true
             if socket >= 0 { shutdown(socket, SHUT_RDWR) }
+            stop?(); stop = nil
         }
     }
     var wasCancelled: Bool { lock.withLock { cancelled } }
@@ -138,6 +206,8 @@ public final class DriverCall: @unchecked Sendable {
 public struct DriverService: Sendable {
     public var socketPath: String
     public var stateFile: URL
+    /// How long the service has to say anything at all, for `answers`.
+    public var patience: Duration = .seconds(5)
 
     public init(socketPath: String = "/var/run/net.summyt.anathema.driver.sock",
                 stateFile: URL = URL(filePath: "/Library/Anathema/Drivers/state.json")) {
@@ -162,10 +232,26 @@ public struct DriverService: Sendable {
         return DriverState.parse(data)
     }
 
+    /// Whether something answers behind the socket. It is asked for something it turns down at once, so nothing is read for
+    /// it and no other request is waited for. Refused, closed without a word and silence all mean no.
+    public func answers() async -> Bool {
+        let call = DriverCall(), limit = patience
+        let tired = Task { try await Task.sleep(for: limit); call.cancel() }
+        defer { tired.cancel() }
+        do {
+            _ = try await ask(["do": "hello"], call: call)
+            return true
+        } catch {
+            // the codes of this side for a connection that came to nothing; any other one is the service's answer
+            return (error as? DriverFault).map { !["internal", "cancelled"].contains($0.code) } ?? false
+        }
+    }
+
     public struct File: Sendable, Equatable {
         public var path: String
         public var size: Int
         public var url: URL
+        public init(path: String, size: Int, url: URL) { self.path = path; self.size = size; self.url = url }
     }
 
     static let mostBytes = 256 << 20
@@ -207,7 +293,10 @@ public struct DriverService: Sendable {
     /// It waits on a thread of its own: the password window may stay open for a long time.
     public func ask(_ request: [String: any Sendable], files: [File] = [], call: DriverCall = DriverCall(),
                     progress: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Data {
-        var line = try JSONSerialization.data(withJSONObject: request.merging(["v": 1]) { a, _ in a }, options: [.sortedKeys])
+        // the bytes that follow are cut up by this list, so it is made in the same place that sends them
+        var request = request.merging(["v": 1]) { a, _ in a }
+        if !files.isEmpty { request["files"] = files.map { ["path": $0.path, "size": $0.size] as [String: any Sendable] } }
+        var line = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
         line.append(0x0A)
         let path = socketPath, first = line
         return try await withCheckedThrowingContinuation { continuation in

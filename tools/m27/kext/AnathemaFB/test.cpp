@@ -2,6 +2,7 @@
 #include "probe_policy.h"
 #include "refresh_pace.h"
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 
 static void paceTest()
@@ -76,12 +77,13 @@ int main()
 	assert(fbFlagsOf(kFBWayArg, 0x8086, 0x0412, 1) == 1 && fbFlagsOf(kFBWayArg, 0x8086, 0x0412, 49) == 49);
 	assert(fbFlagsOf(kFBWayArg, 0x8086, 0x3e92, 5) == 5 && fbFlagsOf(kFBWayArg, 0x8086, 0x0416, 5) == 5);
 	assert(fbFlagsOf(kFBWayDefault, 0x1af4, 0x1050, 0) == 1 && fbFlagsOf(kFBWayArg, 0x1af4, 0x1050, 5) == 5);
-	// AnathemaXe's chip: only with anametal, and a7a8 only with anxefb=1 as well, and never another chip; an installation's anfb=5 is not asking
+	// AnathemaXe's chip: only with anametal, and every one but a7ad only with anxefb=1 as well, and never another chip; an installation's anfb=5 is not asking
 	assert(fbIsGen12(0x8086, 0xa7ad, 1, 0));
 	assert(!fbIsGen12(0x8086, 0xa7ad, 0, 1));
-	assert(!fbIsGen12(0x8086, 0xa7a8, 1, 0) && !fbIsGen12(0x8086, 0xa7a8, 0, 1) && !fbIsGen12(0x8086, 0xa7a8, 1, 2) && fbIsGen12(0x8086, 0xa7a8, 1, 1));
+	for (uint16_t d : {0xa7a8, 0x9a40, 0x9a49, 0x9a78, 0x46a6, 0x46a8, 0x4626, 0x4628})
+		assert(!fbIsGen12(0x8086, d, 1, 0) && !fbIsGen12(0x8086, d, 0, 1) && !fbIsGen12(0x8086, d, 1, 2) && fbIsGen12(0x8086, d, 1, 1) && fbIsGen12(0x8086, d, 2, 1));
 	for (uint32_t d = 0; d < 0x10000; d++) {
-		if (d != 0xa7ad && d != 0xa7a8) assert(!fbIsGen12(0x8086, (uint16_t)d, 1, 1));
+		if (d != 0xa7ad && d != 0xa7a8 && d != 0x9a40 && d != 0x9a49 && d != 0x9a78 && d != 0x46a6 && d != 0x46a8 && d != 0x4626 && d != 0x4628) assert(!fbIsGen12(0x8086, (uint16_t)d, 1, 1));
 		assert(!fbIsGen12(0x10de, (uint16_t)d, 1, 1));
 	}
 	puts("probe policy: ok");

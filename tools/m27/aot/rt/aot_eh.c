@@ -597,8 +597,14 @@ static void close_rec(eh_buf *e, int at) {
 }
 /* CIE (with a personality if pers) whose initial instructions are prog, then one FDE for [lo, hi). */
 static void eh_register(const u8 *prog, int nprog, void *pers, char *lo, char *hi) {
-    eh_buf *e = calloc(1, sizeof *e); /* stays registered for the life of the process */
-    if (!e) abort();
+    /* Registered for the life of the process: aot_eh_init's three and aot_cxx.cpp's two. Not from calloc: the runtime comes
+     * here under aot_cpu's pthread_once, and a program can have a calloc of its own (Firefox's libmozglue). That is lifted
+     * code, asks for the cpu_t and waited for that same once. */
+    static eh_buf recs[5];
+    static u32 nrecs;
+    u32 at = __atomic_fetch_add(&nrecs, 1, __ATOMIC_RELAXED);
+    if (at >= sizeof recs / sizeof *recs) abort();
+    eh_buf *e = &recs[at];
     put32(e, 0);
     put32(e, 0); /* CIE */
     put8(e, 1);
@@ -635,7 +641,7 @@ void aot_eh_rbp_frames(const u8 *saved, int nsaved, void *pers, char *lo, char *
 }
 
 void aot_eh_init(void) {
-    eh_trace = getenv("M27AOT_EH_TRACE") != NULL;
+    eh_trace = aot_env("M27AOT_EH_TRACE") != NULL;
     /* aot_xcall, at its call: the frame is at [rbp-48], its erec holds the rbp of the aot_enter above
      * (efp), and that function's caller is the next frame the unwinder can describe:
      *   CFA = efp + 16, return address at CFA-8, rbp at CFA-16,

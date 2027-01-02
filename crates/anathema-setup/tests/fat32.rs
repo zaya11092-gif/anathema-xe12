@@ -186,3 +186,13 @@ fn long_name_gets_a_vfat_entry() {
     let sum = b"XPATCH~1   ".iter().fold(0u8, |a, &c| a.rotate_right(1).wrapping_add(c));
     assert_eq!(lfn[13], sum);
 }
+
+/// Two long names that shorten to one alias need two aliases in one folder.
+#[test]
+fn like_long_names_get_numbered_aliases() {
+    let files = [FileSpec { path: "anathema/LICENSE-one.txt", data: b"1" }, FileSpec { path: "anathema/LICENSE-two.txt", data: b"2" }];
+    let regions = fat32::build(ESP_SECTORS, 0, "T", &files).unwrap();
+    for alias in [b"LICENS~1TXT", b"LICENS~2TXT"] {
+        assert!(regions.iter().any(|r| r.data.windows(11).any(|w| w == alias)), "{}", String::from_utf8_lossy(alias));
+    }
+}

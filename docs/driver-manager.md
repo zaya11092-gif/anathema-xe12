@@ -12,7 +12,7 @@ suggested English is only what the Terminal tool prints.
 | socket | `/var/run/net.summyt.anathema.driver.sock` | everybody may connect; the service looks who it is |
 | state, for reading | `/Library/Anathema/Drivers/state.json` | written by root, readable by all accounts |
 
-The app starts no program: it talks to the socket and reads state.json. NOT the update queue (`Updates/requests`): it takes requests without a password.
+The app talks to the socket and reads state.json. The one program it starts is `anathema-driver firmware`, as the person who uses it (see `firmware`). NOT the update queue (`Updates/requests`): it takes requests without a password.
 
 ## 2. The socket
 One connection = one request. The client sends ONE line of JSON ending in `\n`, then (only for `check`) the bytes of the files, then waits.
@@ -39,11 +39,11 @@ Answer:
  "refused":null | {"code":CODE,"count":N,"names":[...]},
  "replaces":[{"id":"...","name":"AnathemaRE","version":"1.1","builtin":true}],
  "fits_this_pc":"yes"|"no"|"unknown", "device":"Realtek 10ec:8168"|null,
- "warnings":["not-from-anathema"|"older-than-builtin"|"replaces-builtin"|"private-functions"|"other-version", ...],
+ "warnings":["not-from-anathema"|"older-than-builtin"|"replaces-builtin"|"private-functions"|"other-version"|"same-name", ...],
  "trial_uses_mb":34}
 ```
-`ok:true` with `refused` set = the file was read, but can't be added (don't show an Add button). `anathema` is always false in 0.1.3 (no signed list yet), `signer`
-is text from the file and NOT verified: say "says it is from", never "is from". `not-from-anathema` is always there: always show the warning of section 5.
+`ok:true` with `refused` set = the file was read, but can't be added (don't show an Add button). `anathema` is true only in the answer to `check-listed`, `signer`
+is text from the file and NOT verified: say "says it is from", never "is from". `not-from-anathema` is always there after `check`: show the warning of section 5.
 
 `refused.code`: 
 | code | names | Terminal text |
@@ -52,8 +52,8 @@ is text from the file and NOT verified: say "says it is from", never "is from". 
 | `not-a-driver` | | This is not a kernel extension. |
 | `several` | the kexts found | There is more than one driver in this file. Unpack it and choose one. |
 | `none` | | There is no driver (.kext) in this file. |
-| `damaged` | detail | This file is damaged or incomplete. |
-| `too-big` | | This file is too big for a driver. |
+| `damaged` | detail (not said to people) | This file is damaged. Download it again. |
+| `too-big` | | This driver is too big to add. Nothing was changed. |
 | `apple` | id | Apple's own drivers come only with macOS 27.3. |
 | `protected` | id | This driver protects macOS and only comes with Anathema. |
 | `patcher` | id | Changes macOS while it runs (Lilu and its plug-ins). Anathema doesn't support that. |
@@ -64,11 +64,32 @@ is text from the file and NOT verified: say "says it is from", never "is from". 
 | `descriptions-full` | | There is no room for another driver's description. Remove one first. |
 | `cannot-join` | detail | Can't be joined with macOS 27.3's kernel. |
 
+### check-listed (no password, any account)
+A driver of a signed drivers release (tag `drivers-vX.Y.Z`, [companion app](companion-app.md)). Request: `{"v":1,"do":"check-listed","files":[...]}` + the bytes, like `check`, with exactly five files:
+`manifest.json`, `manifest.json.sig` (of the release), `revoked.json`, `revoked.json.sig` (the list of withdrawn updates) and the one driver, `NAME.kext.tar`. Nothing else in the request counts.
+The service itself checks, in this order: both signatures with the release key; that neither the release's version nor the list's serial is older than one it was shown before (`Drivers/seen.json`); that the list
+doesn't withdraw the version; that the tar has the size and SHA-256 of the manifest's entry of that name; that the entry's `macos` builds, when it has any, hold this one; that its `match` rules fit this PC
+(any rule within a kind, every kind that is there; `cpu.features` as `sysctl` names them, in lower case). Then it answers like `check`, with `maker.anathema` true and without `not-from-anathema`,
+and `try` with that `sha256` adds a driver whose `maker.anathema` stays true. A later `check` of the same bytes is anybody's again.
+Its name and version, in this answer (`drivers[0]`) and in the state from then on, are the release's: the entry's `title`, without one the file's name, and its `version`, without one the release's. They come from the checked manifest, never from the request.
+
+| code | meaning | Terminal text |
+|---|---|---|
+| `list-bad` | a signature, a file that is missing or too many, a release that isn't a drivers one, a tar with something else in it | |
+| `list-old` | older than a release or a list this PC was shown | |
+| `list-withdrawn` | the version is withdrawn | |
+| `list-mismatch` | the driver isn't what the manifest names | |
+| `list-other-macos` | not for this macOS build | |
+| `list-other-pc` | no part of this PC matches | |
+A service from before 0.2.0 answers `bad-request` to `check-listed`; the client says that Anathema has to be updated first. The Terminal tool has no command for it.
+
+The optional fields a driver's entry in the release manifest may have, all for people: `level` (`approved`; anything else, and none, is `test`), `title`, `version`, `about`, and `macos` (builds, as `["26C62"]`).
+
 ### try (password)
 `{"v":1,"do":"try","sha256":"...","auth":"<AuthorizationExternalForm, 32 bytes, base64>"}`. sha256 from a `check` by the SAME account since the last start, at most 1 hour ago.
 Adds exactly the bytes that were checked (the service keeps its own copy), prepares ONE start with it.
 Answer `{"ok":true,"state":{...as section 3}}`. The change is there after a restart; the client offers it, the service never restarts.
-A new `try` replaces a waiting trial. Kept drivers stay on in the trial start.
+A new `try` replaces a waiting trial; the answer then has `replaced_waiting` with the name of the one that was pushed out (else null), and the client says "X was waiting to be tried. Y replaces it." Kept drivers stay on in the trial start.
 
 ### keep, remove (password, but see remove), cancel (no password)
 `{"v":1,"do":"keep","id":"...","auth":"..."}` only in the start that has the driver on trial (else `not-in-trial`).
@@ -80,20 +101,35 @@ Password only for `kept` and `on-trial`. For `trial-over`, `trial-failed`, `off-
 `{"v":1,"do":"state"}` -> `{"ok":true,"state":{...}}`: the same as state.json, freshly made.
 `{"v":1,"do":"report"}` -> `{"ok":true,"text":"..."}`, administrators only: plain text to show before saving. No serial numbers, user or host names, addresses, home paths.
 
+### firmware (password)
+`{"v":1,"do":"firmware","auth":"...","files":[{"path":"any name","size":1234}, ...]}` + the bytes of all files, like `check`. Puts a card's firmware, its licence and notices onto the system. The names sent mean nothing:
+the service knows each file by its SHA-256 in the list built into it (`crates/anathema-core/data/firmware.json`), and takes name and folder from there. Files are root's and nobody else can change them.
+Answer `{"ok":true,"files":3}`; the driver reads them at the next start. `not-firmware` (+ `detail`): a file that isn't in the list, no firmware, or firmware without its licence; nothing is written then, and no password is asked for.
+
+Before that, the files are found and downloaded by `anathema-driver firmware [--needed] [--offline] --pci V:D,... --usb V:D[:bt],...`, which has no rights and refuses to run as root. One JSON object a line:
+- `firmware-needed` with `makers` (`licence`: SHA-256 of its text, `parts`, `bytes`): what is missing or damaged on this system for these cards. Empty: nothing, and the download folder is deleted. With `--needed` it ends here, without the network.
+- Files in `/Library/Anathema/Firmware/macos.firmware`, which the installer leaves there, are taken from this PC; only the rest is downloaded. With `--offline` nothing is downloaded. Nobody is asked about a licence: the texts are in `macos.firmware.txt` beside it.
+- `progress` (`done`, `total`, `unit`), then `firmware-ready` with `files` (`path`, `size`): what to send with `firmware`.
+- `error` with `code`: `offline`, `wrong-file`, `disk-full` (`needed_mb`, `free_mb`).
+Otherwise the codes below. A service from before 0.2.0 answers `bad-request`.
+
 ### Error codes of the actions
 | code | meaning | Terminal text |
 |---|---|---|
 | `cancelled` | password window closed | Cancelled. Nothing was changed. |
 | `password` | wrong three times, or not possible here | The password wasn't accepted. Nothing was changed. |
+| `sandboxed` | the asking program is in a sandbox (every request) | A program in a sandbox can't use the driver manager. |
 | `not-admin` | this account is no administrator | Only an administrator of this PC can add or remove drivers. |
 | `check-first` | no (or too old) check for this sha256 | Check the file again first. |
 | `refused` | + `refused` as above | as above |
 | `trial-running` | `try` while a driver is on trial in this start; before any password | Another driver is being tried right now. Keep or remove it first. |
 | `no-parts` | the parts are missing (an installation from before 0.1.3 has no service and no socket at all, see 2) | This installation can't add drivers yet. Update Anathema to 0.1.3 or newer first. |
-| `parts-other` | parts don't belong to this system (an update brought another collection) | The files needed to add drivers don't match this version of Anathema. |
+| `parts-other` | parts don't belong to this system (an update brought another collection) | This version of Anathema came without the files for adding drivers. In the Anathema app, open General, then Software Update, and choose Go Back. Then add the driver again. |
 | `no-room` | + `needed_mb`, `free_mb` | Not enough room on the boot partition: N MB needed, N MB free. |
-| `disk-full` | macOS volume | Not enough free space on the macOS drive. |
+| `disk-full` | macOS volume | The macOS drive is full. Free some space and try again. Nothing was changed. |
 | `update-waiting` | a system update is not finished | An update is waiting for a restart. Restart first, then try again. |
+| `several-named` | + `ids`: `remove` with a name that more than one added driver has | More than one driver has this name. Say which one by its id. |
+| `boot-partition-open` | + `detail`: macOS has the boot partition mounted | Anathema's boot partition is open. Eject the drive called EFI and try again. |
 | `no-boot-partition` | + `detail` | Anathema's boot partition wasn't found. |
 | `not-in-trial` | | "Keep" works only in the start that has the driver. |
 | `unknown-driver` | no such id | There is no added driver with this name. |
@@ -107,16 +143,17 @@ Password only for `kept` and `on-trial`. For `trial-over`, `trial-failed`, `off-
   refused (`password`): the user must have seen OUR text.
 - Terminal: instead of `auth` the tool sends `"user"` and `"password"`, read from the terminal without echo. The app must not use this.
 - Accounts that aren't administrators get `not-admin` before any sheet.
+- A program in a sandbox gets `sandboxed` for every request, reading ones included, and what it sends is not read. The service asks the sandbox about the connection's audit token, so a process number that is used again, or a program that has become another one, does not get through.
 
 ## 3. State (`state.json`, and `state` in answers)
 ```
-{"v":1, "written":"2026-12-24T14:00:00Z", "ready":true, "why_not":null|"no-parts"|"parts-other"|"no-boot-partition",
+{"v":1, "written":"2026-12-24T14:00:00Z", "ready":true, "why_not":null|"no-parts"|"parts-other"|"no-boot-partition"|"boot-partition-open",
  "restart_needed":false,             the next start has other drivers than this one (after keep in the trial start: false)
  "this_start":"normal"|"trial",      "trial" = the added collection of a trial is really running
  "drivers":[{"id":"...","name":"AnathemaRE","version":"1.2","file":"AnathemaRE.zip","sha256":"...",
              "maker":{...as check}, "replaces_builtin":true,
              "state":STATE, "reason":null|CODE, "running":true, "since":"2026-12-24T13:59:00Z"}],
- "notice":null|{"n":7,"code":STATE or CODE,"id":"...","name":"AnathemaRE","since":"..."}}
+ "notice":null|{"n":7,"code":STATE or CODE,"id":"...","name":"AnathemaRE","more":["AnathemaHDA"],"since":"..."}}
 ```
 | STATE | meaning | what the user can do |
 |---|---|---|
@@ -126,11 +163,14 @@ Password only for `kept` and `on-trial`. For `trial-over`, `trial-failed`, `off-
 | `trial-failed` | the trial start never got as far as macOS's services, or ended suddenly (no shutdown in order) within 15 minutes | report, remove from the list |
 | `kept` | in every start (`running:false` = from the next one on) | remove |
 | `off-after-update` | an update brought another collection; reason `parts-other`, or a refused.code if it no longer fits | try again, remove |
+| `set-aside` | an update brought Anathema's own driver of the same identifiers, as new or newer. The files stay | keep (bring it back, password), remove |
 | `off-bad-starts` | two starts in a row didn't get to macOS's services; or, with reason `ended-suddenly`, three in a row ended suddenly within 15 minutes (the start that notices the third still runs it: `running:true`, `restart_needed:true`) | report, try again, remove |
 | `removing` | removed, still running until the restart | restart |
 
 After an update that brings matching parts, the service joins kept drivers again by itself: `kept`, `restart_needed:true`, notice `rejoined`.
-**Say it once:** `notice` is the newest thing the user has not caused himself (`trial-failed`, `trial-over`, `off-after-update`, `off-bad-starts`, `rejoined`). `n` only grows: keep the last
+A kept driver is not joined again if the updated system has a driver under every identifier it has (only `net.summyt.anathema.*`), each as new or newer: state `set-aside`, notice `set-aside`. Its files stay; `keep NAME` takes it back until the next update decides again. A newer kept driver, and any driver Anathema doesn't have itself, stays kept. `store.json` writes it as `kept` with `aside:true`, so a system rolled back to an older Anathema joins it again by itself.
+`notice.more` (absent if empty): the names of the others the same happened to at this start; name them all.
+**Say it once:** `notice` is the newest thing the user has not caused himself (`trial-failed`, `trial-over`, `off-after-update`, `off-bad-starts`, `rejoined`, `set-aside`). `n` only grows: keep the last
 `n` you showed in the app's own settings, show it when it is higher. `trial-failed` is there within seconds of the first login after it.
 state.json is replaced whole (rename); watch the FOLDER `/Library/Anathema/Drivers`, not the file.
 No state.json at all = an installation from before 0.1.3 (`no-parts`).
@@ -189,3 +229,8 @@ While something is on trial, or a notice is from this start, the service keeps `
   2. Every driver in `state.drivers` gets `"instead_of":["<id>", ...]` and `"device_has": null|{"id","name"}`: who runs the device in this start, the driver itself or one of `instead_of`. With `in_use:false` and `device_has` another one,
      say so: the added driver is loaded, but it didn't take its device, so nothing was tried.
   3. A driver that hangs: one press of the power button (hold it until the PC is off). The PC doesn't restart by itself then, as it does after a panic.
+- 12-27, 10 (addition): `firmware`.
+- 12-27, 11 (addition): the command `anathema-driver firmware`.
+- 12-28, 12 (change, before any release): `--offline`; `--accept-licence` and `firmware-licence` are gone.
+- 12-29, 13 (additions, for 0.2.0): `check-listed`, its `list-*` codes and the manifest's optional fields. `maker.anathema` can be true now, and then `not-from-anathema` is missing from `warnings`.
+- 12-30, 14 (change, before any release): a driver added by `check-listed` carries the release's name and version; `keep` and `remove` take that name too.

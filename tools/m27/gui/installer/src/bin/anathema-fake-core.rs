@@ -9,6 +9,7 @@
 //!   FAKE_CORE_FAIL=aot   stop with an error when this step starts (catalog, download, extract, aot, ...)
 //!   FAKE_CORE_PC=weak    the hardware check of a PC that cannot run macOS 27
 //!   FAKE_CORE_PC=newcpu  the sample PC with an Intel processor the macOS kernel does not know
+//!   FAKE_CORE_PC=noavx   the sample PC with a Celeron without AVX, which macOS 27 can't start on
 //!   FAKE_CORE_LEAK=1     print the account password and the names in the log, as a misbehaving core might
 
 use std::io::{Read, Write};
@@ -136,7 +137,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
-fn check(weak: bool, new_cpu: bool) {
+fn check(weak: bool, new_cpu: bool, no_avx: bool) {
     let item = |id: &str, name: &str, status: &str, detail: &str, class: u32| {
         emit(&serde_json::json!({"event": "check", "item": id, "name": name, "status": status, "detail": detail, "class": class}).to_string());
     };
@@ -149,20 +150,22 @@ fn check(weak: bool, new_cpu: bool) {
         item("network", "10ec:c821", "unsupported", "no Wi-Fi", 0x0280);
         item("gpu", "8086:3185", "partial", "Works, but graphics will be slow.", 0x0300);
         item("audio", "8086:3198", "unsupported", "no HD Audio codec driver yet: no sound", 0x0403);
-        item("usb", "8086:31a8", "partial", "xHCI works; at most 15 ports", 0x0c03);
+        item("usb", "8086:31a8", "supported", "xHCI works; at most 15 ports", 0x0c03);
     } else {
         // the shared mock's PC, plus a Wi-Fi adapter, which this installer has something to say about
         if new_cpu {
             // the wording of the shared table (crates/anathema-core/data/compat.json) for an Intel model outside the
             // kernel's list
             item("cpu", "13th Gen Intel(R) Core(TM) i5-13400", "unsupported", "the macOS 27 kernel does not know this processor; the loader presents it as Haswell. 12th to 14th generation and low-power Pentium, Celeron and Atom most likely stop while starting, others have not been reported", 0);
+        } else if no_avx {
+            item("cpu", "Intel(R) Celeron(R) CPU G1820 @ 2.70GHz", "unsupported", "a Pentium or Celeron without AVX: macOS 27 stops while it starts, over and over. A Core i3, i5 or i7 of the same generation has AVX", 0);
         } else {
             item("cpu", "Intel(R) Core(TM) i5-4570 CPU @ 3.20GHz", "supported", "Haswell to Cascade Lake boot to the desktop in QEMU", 0);
         }
         item("ram", "15.9 GB", "supported", "", 0);
         item("firmware", "UEFI", "supported", "", 0);
         item("secure-boot", "Secure Boot off", "supported", "", 0);
-        item("usb", "Intel xHCI [8086:8c31]", "partial", "xHCI works; at most 15 ports", 0x0c03);
+        item("usb", "Intel xHCI [8086:8c31]", "supported", "xHCI works; at most 15 ports", 0x0c03);
         item("network", "Intel I217-LM [8086:153a]", "partial", "Intel Gigabit (AnathemaEM): driver is in the build, not tried on every board", 0x0200);
         item("network", "Intel Wireless 7260 [8086:08b1]", "unsupported", "no Wi-Fi", 0x0280);
         item("gpu", "Intel HD Graphics 4600 [8086:0412]", "partial", "Works, but graphics will be slow.", 0x0300);
@@ -181,7 +184,7 @@ fn main() {
     let fail_at = std::env::var("FAKE_CORE_FAIL").ok();
     let fail_at = fail_at.as_deref();
     match args.first().map(String::as_str) {
-        Some("check") => check(std::env::var("FAKE_CORE_PC").as_deref() == Ok("weak"), std::env::var("FAKE_CORE_PC").as_deref() == Ok("newcpu")),
+        Some("check") => check(std::env::var("FAKE_CORE_PC").as_deref() == Ok("weak"), std::env::var("FAKE_CORE_PC").as_deref() == Ok("newcpu"), std::env::var("FAKE_CORE_PC").as_deref() == Ok("noavx")),
         Some("fetch") => {
             let accepted = args.iter().any(|a| a == "--accept-license");
             match opt(&args, "--media") {
@@ -206,18 +209,32 @@ fn main() {
                 }
             }
             if let Some(cache) = opt(&args, "--cache") {
-                let _ = std::fs::create_dir_all(cache);
+                // not its parents: a test that has ended removed them, and nothing may make them again
+                let _ = std::fs::create_dir(cache);
             }
             replay(FETCH, speed, fail_at);
         }
-        // says in the log what it was asked for
         Some("firmware") => {
-            if std::env::var("FAKE_CORE_FIRMWARE").as_deref() == Ok("stuck") {
-                std::thread::sleep(Duration::from_secs(600));
+            let mut cards = if std::env::var_os("FAKE_CORE_FIRMWARE").is_some() { vec!["8086:2723", "10de:2484"] } else { vec![] };
+            emit(&serde_json::json!({"event": "log", "level": "info", "text": format!("fake core: {}", args.join(" "))}).to_string());
+            // FAKE_CORE_STICK: what the drive's firmware file holds: "full", "none" (nothing), "damaged" (one Bluetooth file)
+            // or "nvidia" (not NVIDIA's)
+            let stick = opt(&args, "--from").map(|_| std::env::var("FAKE_CORE_STICK").unwrap_or_else(|_| "full".into()));
+            if stick.as_deref() == Some("damaged") && !cards.is_empty() {
+                cards.push("8087:0029");
             }
-            let from = opt(&args, "--from").map(|d| format!("from {d}{}, ", if args.iter().any(|a| a == "--accept-shipped") { " with --accept-shipped" } else { "" })).unwrap_or_default();
-            let licences = opt(&args, "--accept-licence").map_or(0, |v| v.split(',').count());
-            emit(&serde_json::json!({"event": "log", "level": "info", "text": format!("fake core: firmware {from}{licences} licences accepted by sha256")}).to_string());
+            for card in cards.iter().filter(|_| args.iter().any(|a| a == "--offline")) {
+                let gone = match stick.as_deref() {
+                    Some("none") => true,
+                    Some("damaged") => card.starts_with("8087"),
+                    Some("nvidia") => card.starts_with("10de"),
+                    _ => false,
+                };
+                if gone {
+                    let name = if card.starts_with("8087") { "LICENCE.ibt_firmware" } else { card };
+                    emit(&serde_json::json!({"event": "firmware-missing", "name": name, "cards": [card], "package": card.starts_with("10de")}).to_string());
+                }
+            }
         }
         Some("build") => {
             let mut password = String::new();
@@ -245,8 +262,11 @@ fn main() {
             let out = std::path::Path::new(out);
             let esp = out.join("esp");
             let uuid = "5A1D2C3E-27C3-4B6F-9A10-26C62ANATHEM".replace("ANATHEM", "0DEC0DE");
-            let _ = std::fs::create_dir_all(esp.join("EFI/BOOT"));
-            let _ = std::fs::create_dir_all(esp.join("anathema"));
+            // one level at a time, below a folder that is there: a test that has ended removed it, and this child of
+            // its installation must not make it again
+            for d in [out.to_path_buf(), esp.clone(), esp.join("EFI"), esp.join("EFI/BOOT"), esp.join("anathema")] {
+                let _ = std::fs::create_dir(d);
+            }
             let _ = std::fs::write(esp.join("EFI/BOOT/BOOTX64.EFI"), b"fake loader");
             let _ = std::fs::write(esp.join("anathema/xkernel"), b"fake kernel");
             let _ = std::fs::write(esp.join("anathema/xkc.bin"), b"fake kernel collection");

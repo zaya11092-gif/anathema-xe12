@@ -8,40 +8,67 @@ extension RealSource {
     func openDrivers(_ model: PCModel, again: Bool) async {
         guard driversOffered else { return }
         readDrivers(model)
+        // a person who asks again is told at once, the page that opens by itself waits for the service to come up
+        let silent = await lookForService(within: again ? .zero : serviceGrace)
+        show(on: &model.facts)
         // no state file yet: the service knows, a guess would not
-        if drivers.isThere, drivers.state() == nil, let answer = try? await drivers.ask(["do": "state"]),
+        if drivers.isThere, !silent, drivers.state() == nil, let answer = try? await drivers.ask(["do": "state"]),
            let state = DriverState.parse(answer: answer) {
             apply(state, to: &model.facts)
         }
-        if drivers.isThere, model.facts.administrator, !model.facts.addedDrivers.isEmpty, model.facts.driverServiceReport == nil {
+        if drivers.isThere, !silent, model.facts.administrator, !model.facts.addedDrivers.isEmpty, model.facts.driverServiceReport == nil {
             model.facts.driverServiceReport = await serviceReport()
         }
-        if again || listAsked.map({ Date.now.timeIntervalSince($0) >= 3600 }) ?? true {
-            listAsked = .now
-            listFailed = false
-            model.facts.driverListFailed = false
-            let data = try? await getList()
-            list = data.flatMap(DriverList.read)
-            listFailed = list == nil
+        if again || listAsked.map({ Date.now.timeIntervalSince($0) >= 3600 }) ?? true { await askForDrivers(model) }
+        show(on: &model.facts)
+    }
+
+    /// The newest signed release, matched against this PC. Without one that can be trusted nothing is offered.
+    func askForDrivers(_ model: PCModel) async {
+        listAsked = .now
+        listFailed = false
+        model.facts.driverListFailed = false
+        release = await getDrivers()
+        listFailed = release == nil
+        let read = hardware
+        let pc = await Task.detached { read() }.value
+        offers = release.map { release in
+            release.drivers.compactMap { driver in pc.parts(for: driver).map { DriverOffer(driver: driver, parts: $0) } }
         }
-        model.facts.driverList = list
-        model.facts.driverListFailed = listFailed
+        show(on: &model.facts)
+    }
+
+    /// Whether the service is there to be asked but doesn't answer. Without a socket there is none, which is said differently.
+    private func lookForService(within grace: Duration = .zero) async -> Bool {
+        let drivers = drivers
+        serviceSilent = drivers.isThere ? !(await answersWithin(grace) { await drivers.answers() }) : false
+        return serviceSilent
+    }
+
+    private func show(on facts: inout PCFacts) {
+        facts.driverServiceSilent = serviceSilent
+        facts.driverOffers = offers
+        facts.driverListFailed = listFailed
+        if Self.systemTooOld(facts.system) != nil { facts.driversNotReadyCode = "system-too-old" }
     }
 
     /// What is added and what comes with Anathema, as the service left it in its state file. A file that can't be
     /// read changes nothing.
     func readDrivers(_ model: PCModel) {
-        guard driversOffered else { return }
         model.facts.administrator = Self.isAdministrator
-        model.facts.driverList = list
-        model.facts.driverListFailed = listFailed
+        show(on: &model.facts)
         model.facts.noDriverService = !drivers.isThere
         if let state = drivers.state() { apply(state, to: &model.facts) }
     }
 
     func apply(_ state: DriverState, to facts: inout PCFacts) {
-        facts.driversNotReady = state.ready ? nil : DriverTrouble.sentence(state.whyNot ?? "")
+        // said on every PC, also while adding drivers isn't offered
+        leftOutIsNew = state.leftOut?.new == true
+        guard driversOffered else { return }
+        facts.driversNotReadyCode = Self.systemTooOld(facts.system) != nil ? "system-too-old" : state.ready ? nil : state.whyNot ?? ""
         facts.driverRestartNeeded = state.restartNeeded
+        facts.turnedOffDrivers = (state.turnedOff ?? []).map(\.name)
+        facts.driverRetryWaits = state.retryWaits == true
         let dates = ISO8601DateFormatter()
         facts.addedDrivers = state.drivers.map { driver in
             let kind: AddedDriver.State = switch driver.state {
@@ -53,33 +80,41 @@ extension RealSource {
             case "trial-over": .trialOver
             case "trial-failed": .trialFailed
             case "off-after-update": .offAfterUpdate
+            case "set-aside": .setAside
             default: .off
             }
             var file = DriverFile(name: driver.name, identifier: driver.id, version: driver.version, fileName: driver.file,
                                   maker: driver.maker?.signer, bytes: 0, verdict: .unknown)
             file.fromAnathema = driver.maker?.anathema == true
             return AddedDriver(file: file, state: kind, added: driver.since.flatMap(dates.date) ?? .now,
-                               running: driver.running, reason: driver.reason)
+                               running: driver.running, reason: driver.reason, inUse: driver.inUse,
+                               instead: driver.deviceHas.flatMap { $0.id == driver.id ? nil : $0.name })
+        }
+        facts.driversLeftOut = state.leftOut.map {
+            var out = DriversLeftOut(why: $0.why, drivers: $0.drivers, off: $0.off ?? [], added: $0.added ?? [], back: $0.back == true)
+            out.stayOff = facts.addedDrivers.filter { $0.state == .leftOut }
+            return out
         }
         facts.builtInDrivers = (state.builtin ?? []).map { driver in
-            let by = state.drivers.first { $0.id == driver.replacedBy }?.name
-            let about = by.map { "\($0) runs in its place" }
+            let by = state.drivers.first { $0.id == driver.replacedBy }
+            let about = by.map { $0.inUse == false ? "\($0.name) replaces it, but isn't in use" : "\($0.name) runs in its place" }
                 ?? (driver.inUse == true ? "In use on this PC" : driver.inUse == false ? "Not used on this PC" : "Comes with Anathema")
             return BuiltInDriver(name: driver.name, about: about, version: driver.version, running: driver.inUse != false)
         }
         facts.driverNotice = state.notice.flatMap { notice in
             guard notice.n > defaults.integer(forKey: "driverNoticeRead") else { return nil }
             let said = DriverNotice(n: notice.n, code: notice.code, name: notice.name ?? "a driver",
-                                    reason: state.drivers.first { $0.id == notice.id }?.reason)
+                                    reason: state.drivers.first { $0.id == notice.id }?.reason,
+                                    more: notice.more ?? [])
             return said.sentence == nil ? nil : said
         }
     }
 
-    /// A question or news about a driver is why the app was opened: it starts on that page.
     func openDriversIfAsked(_ model: PCModel) {
         guard driversOffered, drivers.isThere, !askedAboutDrivers else { return }
         askedAboutDrivers = true
-        if model.facts.driverNotice != nil || model.driverOnTrial?.state == .trying { model.go(.drivers) }
+        showAQuestion(model)
+        lookAgainWhenTheServiceHas(model)
     }
 
     func inspect(_ url: URL) async -> DriverFile {
@@ -89,15 +124,71 @@ extension RealSource {
         self.call = call
         do {
             let files = try await Task.detached { try DriverService.files(of: url) }.value
-            let sent = files.map { ["path": $0.path, "size": $0.size] as [String: any Sendable] }
-            let answer = try await drivers.ask(["do": "check", "name": url.lastPathComponent, "files": sent], files: files, call: call)
+            if await lookForService() { throw DriverFault("no-answer") }
+            let answer = try await drivers.ask(["do": "check", "name": url.lastPathComponent], files: files, call: call)
             guard let check = DriverCheck.parse(answer) else { return file }
             return Self.file(from: check, fileName: url.lastPathComponent)
         } catch let fault as DriverFault {
             file.verdict = .refused(Self.refusal(fault.refused) ?? DriverRefusal(code: fault.code))
+            file.unanswered = fault.code == "no-answer"
             return file
         } catch {
             file.verdict = .refused(DriverRefusal(code: "damaged"))
+            return file
+        }
+    }
+
+    /// The added driver that is off, looked at again from what the service kept of it.
+    func inspect(again added: AddedDriver) async -> DriverFile {
+        var file = added.file
+        let call = DriverCall()
+        self.call = call
+        do {
+            if await lookForService() { throw DriverFault("no-answer") }
+            let answer = try await drivers.ask(["do": "check-again", "id": added.file.identifier], call: call)
+            guard let check = DriverCheck.parse(answer) else { throw DriverFault("internal") }
+            return Self.file(from: check, fileName: added.file.fileName)
+        } catch let fault as DriverFault {
+            file.verdict = .refused(Self.refusal(fault.refused) ?? DriverRefusal(code: fault.code == "bad-request" ? "update-first" : fault.code,
+                                                                                 said: DriverTrouble.sentence(fault.code)))
+            file.unanswered = fault.code == "no-answer"
+            return file
+        } catch {
+            file.verdict = .refused(DriverRefusal(code: "internal"))
+            return file
+        }
+    }
+
+    func inspect(_ offer: DriverOffer) async -> DriverFile {
+        let driver = offer.driver
+        var file = DriverFile(name: driver.name, identifier: "", version: driver.version, fileName: driver.file,
+                              maker: nil, bytes: Int64(driver.bytes), verdict: .refused(DriverRefusal(code: "download")))
+        file.listed = driver
+        guard let release else { return file }
+        let folder = FileManager.default.temporaryDirectory.appending(path: "driver-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let call = DriverCall()
+        self.call = call
+        do {
+            // before anything is downloaded for it
+            if await lookForService() { throw DriverFault("no-answer") }
+            let files = try await downloadDriver(driver, release, folder)
+            let answer = try await drivers.ask(["do": "check-listed"], files: files, call: call)
+            // only the service says it is from Anathema, and nothing that it doesn't say so about goes on from here
+            guard let check = DriverCheck.parse(answer), check.maker.anathema else {
+                file.verdict = .refused(DriverRefusal(code: "list-bad"))
+                return file
+            }
+            var found = Self.file(from: check, fileName: driver.file)
+            found.listed = driver
+            return found
+        } catch let fault as DriverFault {
+            // a service from before this doesn't know the request
+            file.verdict = .refused(Self.refusal(fault.refused) ?? DriverRefusal(code: fault.code == "bad-request" ? "update-first" : fault.code,
+                                                                                 said: DriverTrouble.sentence(fault.code)))
+            file.unanswered = fault.code == "no-answer"
+            return file
+        } catch {
             return file
         }
     }
@@ -135,35 +226,45 @@ extension RealSource {
             self.call = call
             Task {
                 do {
+                    if await lookForService() {
+                        model.facts.driverServiceSilent = true
+                        throw DriverFault("no-answer")
+                    }
                     let answer = try await changing(["do": "try", "sha256": file.sha256], call: call) { step in
                         Task { @MainActor in if case .adding = model.lookingAt { model.lookingAt = .adding(file, step: Self.step(step)) } }
                     }
                     take(answer, model)
-                    model.lookingAt = .ready(file)
+                    var added = file
+                    added.pushedOut = DriverState.replacedWaiting(answer: answer)
+                    model.lookingAt = .ready(added)
                 } catch {
                     let fault = error as? DriverFault ?? DriverFault("internal")
                     // the password window was closed: back to the question, nothing said
                     if fault.code == "cancelled" { model.lookingAt = .found(file) }
-                    else { model.lookingAt = Self.failed(fault) }
+                    else { model.lookingAt = Self.failed(fault, canGoBack: model.facts.earlier != nil) }
                 }
             }
         case .keepDriver(let driver):
-            change(["do": "keep", "id": driver.id], password: true, model)
+            change(["do": "keep", "id": driver.id], of: driver, password: true, model)
         case .removeDriver(let driver):
             // one that only waits is taken back without a password, one that is off is only taken off the list
-            if driver.state == .waiting { change(["do": "cancel"], password: false, model) }
-            else { change(["do": "remove", "id": driver.id], password: !driver.state.isOff, model) }
+            if driver.state == .waiting { change(["do": "cancel"], of: driver, password: false, model) }
+            else { change(["do": "remove", "id": driver.id], of: driver, password: !driver.state.isOff, model) }
         case .readDriverNotice(let n):
             defaults.set(n, forKey: "driverNoticeRead")
+        case .useAllDrivers:
+            change(["do": "use-all"], password: false, model)
         case .restartForDrivers:
             restart(model)
+        case .retryDrivers:
+            change(["do": "retry"], row: DriverChange.retry, password: true, model)
         default:
             break
         }
     }
 
-    static func failed(_ fault: DriverFault) -> LookingAt {
-        let why = refusal(fault.refused)?.sentence ?? DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb)
+    static func failed(_ fault: DriverFault, canGoBack: Bool = false) -> LookingAt {
+        let why = refusal(fault.refused)?.sentence ?? DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb, canGoBack: canGoBack)
         var details = [fault.code, fault.detail].compactMap { $0 }.joined(separator: ": ")
         if let names = fault.refused?.names ?? fault.names { details += "\n" + names.joined(separator: "\n") }
         return .failed(title: "The driver couldn't be added. Nothing was changed.", sentence: why, details: details)
@@ -178,17 +279,28 @@ extension RealSource {
         }
     }
 
-    private func change(_ request: [String: any Sendable], password: Bool, _ model: PCModel) {
+    /// The steps of keeping or removing one that is there already.
+    static func changeStep(_ progress: String) -> String {
+        progress == "building" ? "Putting your other drivers together again. This can take a minute." : step(progress)
+    }
+
+    /// `of`, or `row` for what is no added driver: the row that says how far it is.
+    private func change(_ request: [String: any Sendable], of driver: AddedDriver? = nil, row: String? = nil, password: Bool, _ model: PCModel) {
         model.facts.driverProblem = nil
+        let row = driver?.id ?? row
+        if let row { model.changingDriver = DriverChange(id: row, step: Self.changeStep("")) }
         Task {
+            defer { if row != nil { model.changingDriver = nil } }
             do {
-                let answer = password ? try await changing(request, call: DriverCall()) { _ in }
+                let answer = password ? try await changing(request, call: DriverCall(), progress: { step in
+                    Task { @MainActor in model.changingDriver?.step = row == DriverChange.retry ? Self.step(step) : Self.changeStep(step) }
+                })
                     : try await drivers.ask(request)
                 take(answer, model)
             } catch {
                 let fault = error as? DriverFault ?? DriverFault("internal")
                 if fault.code != "cancelled" {
-                    model.facts.driverProblem = DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb)
+                    model.facts.driverProblem = DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb, canGoBack: model.facts.earlier != nil)
                 }
             }
         }
@@ -196,7 +308,7 @@ extension RealSource {
 
     /// A request the service wants a password for. It gets a reference that holds no right: the service asks for
     /// it itself, in macOS's window. The app never sees the password.
-    private func changing(_ request: [String: any Sendable], call: DriverCall,
+    func changing(_ request: [String: any Sendable], files: [DriverService.File] = [], call: DriverCall,
                           progress: @escaping @Sendable (String) -> Void) async throws -> Data {
         var reference: AuthorizationRef?
         var form = AuthorizationExternalForm()
@@ -205,7 +317,7 @@ extension RealSource {
         // kept until the answer is there
         defer { AuthorizationFree(reference, []) }
         let auth = withUnsafeBytes(of: &form.bytes) { Data($0).base64EncodedString() }
-        return try await drivers.ask(request.merging(["auth": auth]) { a, _ in a }, call: call, progress: progress)
+        return try await drivers.ask(request.merging(["auth": auth]) { a, _ in a }, files: files, call: call, progress: progress)
     }
 
     /// The last line of `try`, `keep`, `remove` and `cancel` carries the new state.

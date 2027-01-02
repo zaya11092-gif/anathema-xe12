@@ -61,6 +61,20 @@ folder = tree / "buildroot/anathema-image-folder"
 shutil.rmtree(folder)
 shutil.copytree(src / "tools/m27/gui/image", folder, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
 
+# the list of certificate authorities is MPL-2.0 data: its notice and its source go out with the image
+ca = list(br.glob("build/ca-certificates-*"))
+need(len(ca) == 1, "the output folder has no built ca-certificates")
+(tree / "sources/ca-certificates").mkdir(parents=True, exist_ok=True)
+for name in ("mozilla/certdata.txt", "debian/copyright"):
+    shutil.copyfile(ca[0] / name, tree / "sources/ca-certificates" / pathlib.Path(name).name)
+for f in (folder / "licenses").iterdir():
+    shutil.copyfile(f, tree / "stick-licenses" / f.name)
+
+# the macOS firmware on the stick (firmware-file.py): its licences and notices
+macfw = tree / "macos-firmware"
+shutil.rmtree(macfw, ignore_errors=True)
+shutil.copytree(dist / "macos-firmware-licences", macfw)
+
 # the notices that came with the engine, as this bundle ships them
 notices = tree / "engine-bundle-notices"
 shutil.rmtree(notices)
@@ -103,7 +117,7 @@ readme.write_text(text)
 # every text the stick carries is in the archive too
 listed = (dist / "stick-files.txt").read_text().splitlines()
 on_stick = {l.split("/LICENSES/")[1] for l in listed if "/LICENSES/" in l and not l.endswith("/")}
-here = {f.name for d in ("stick-licenses", "firmware/licenses") for f in (tree / d).rglob("*") if f.is_file()}
+here = {f.name for d in ("stick-licenses", "firmware/licenses", "macos-firmware") for f in (tree / d).rglob("*") if f.is_file()}
 need(on_stick and on_stick <= here, f"on the stick and not in the archive: {sorted(on_stick - here)}")
 need({f.name for f in (tree / "stick-licenses").iterdir()} <= on_stick, "a text of stick-licenses/ is not on the stick")
 

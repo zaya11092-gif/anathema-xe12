@@ -10,6 +10,7 @@ Anathema targets macOS 27.3 on x86_64 PCs. Join the [Discord](https://discord.gg
 
 ## Working on the code
 - `crates/anathema-xboot` is the UEFI loader that starts the kernel. `tools/` has the scripts that build the kext collection, the root image and the test disks (see [tools/README.md](tools/README.md)).
+- Graphics (kernel drivers, Vulkan, Metal): start with [docs/gpu-development.md](docs/gpu-development.md).
 - Test in QEMU before requesting a hardware test. `tools/qemu/xrun_esp.sh` exercises the loader. A desktop test needs a root disk too. The shared Debian host has one QEMU slot. Check for an existing VM first and leave other contributors' runs alone.
 - Record the commit, build inputs, CPU count, boot arguments, last visible milestone and what you actually tested in [PROGRESS.md](PROGRESS.md). Label results from other branches. Include a regression test or a log line with a fix.
 - Use only macOS 27 inputs for new builds. See the [pipeline limitations](docs/install.md#building-the-stick) before reusing older scripts. Disclose changes to signature, entitlement, sandbox or quarantine checks in the commit and progress log.
@@ -34,7 +35,7 @@ back to a branch from before the move: `git submodule deinit -f tools/m27/kext`,
 To change a driver, commit inside `tools/m27/kext` on a branch and open the pull request in anathema-drivers. After it is merged, the new pin is committed here with `git add tools/m27/kext`.
 
 If your branch is from before the drivers moved, `tools/release/move-branch.py` splits it for you.
-The Rust toolchain is pinned in `rust-toolchain.toml`. On Windows, the [archive extraction test](crates/anathema-media/src/m27_apply.rs) creates a symbolic link. If `untar_puts_owner_and_mode_in_meta` fails with OS error 1314, run it in an environment with symlink support, such as a Windows development machine with Developer Mode enabled.
+The Rust toolchain is pinned in `rust-toolchain.toml`. The build tools run on Linux and macOS. Of the crates here, CI tests `anathema-bootlog` and `anathema-flash` on Windows; `anathema-media`, and everything that uses it, does not compile there. Use WSL or a Linux machine for the rest.
 
 Run the host unit tests without Apple binaries or QEMU.
 ```sh

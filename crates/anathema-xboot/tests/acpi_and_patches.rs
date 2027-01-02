@@ -3,11 +3,11 @@ use anathema_xboot::acpi::{
 };
 use anathema_xboot::macho::KBASE;
 use anathema_xboot::patches::{
-    apply_patch_in_buf, build_amd_cpuid_spoof_cave, cpuid_family_model, intel_needs_cpuid_spoof, intel_takes_msr_patches, intel_topology, patches_out_of_place, tsc_leaf15_patch, IntelCpu, IntelTopology, commpage_enter_blob_fits, loadkexts_blob_fits,
+    apply_patch_in_buf, build_amd_cpuid_spoof_cave, spoof_model, HASWELL, SANDY_BRIDGE, WESTMERE, cpuid_family_model, f16c_patches, intel_needs_cpuid_spoof, intel_takes_msr_patches, intel_topology, patches_out_of_place, tsc_leaf15_patch, IntelCpu, IntelTopology, commpage_enter_blob_fits, loadkexts_blob_fits,
     patch_analytics_hub, patch_jmp_rel32, patch_pci_10bit_tags, patch_tsc_ratio_site, patch_xhci_intx, prepare_commpage_enter_blob,
     prepare_loadkexts_blob, relocate_marker_cave, relocate_marker_cave_in_place, relocate_placeholder, Patch,
     PatchOutcome, AMD_PATCHES, AMFI_STANDIN_PATCHES, COMMPAGE_ENTER_PLACEHOLDER, CSR_INTERNAL_PATCHES,
-    EARLY_NMI_PATCHES, EARLY_VM_PATCHES, KEXTD_BUSY_PATCHES, KPRINTF_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
+    EARLY_NMI_PATCHES, EARLY_VM_PATCHES, F16C_PATCHES, KEXTD_BUSY_PATCHES, KPRINTF_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
     qtn_wait_ms, write_qtn_mailbox, QTN_SIGNAL_TEXT, vm_patches, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, VM_LOCK_PANIC_PATCHES, VM_TIMEOUT_SHIFT, WORK_INTERVAL_PATCHES,
 };
 
@@ -116,6 +116,7 @@ fn static_patch_tables_are_consistent_and_non_overlapping() {
         ("KEXTD_BUSY_PATCHES", KEXTD_BUSY_PATCHES),
         ("WORK_INTERVAL_PATCHES", WORK_INTERVAL_PATCHES),
         ("KPRINTF_PATCHES", KPRINTF_PATCHES),
+        ("F16C_PATCHES", F16C_PATCHES),
         ("CSR_INTERNAL_PATCHES", CSR_INTERNAL_PATCHES),
         ("VM_LOCK_PANIC_PATCHES", VM_LOCK_PANIC_PATCHES),
     ] {
@@ -380,11 +381,11 @@ fn relocates_stub_blobs_amd_cpuid_cave_and_markers() {
     assert_eq!(&page[0xff0..0xff8], b"ANXQTNMB");
     assert_eq!(page[0xff8..0x1000], (KBASE + 0x207_f880).to_le_bytes());
 
-    // AMD CPUID Haswell spoof cave
+    // CPUID spoof cave, as Haswell
     let mut site = [0x80u8, 0x3d, 0, 0, 0, 0, 0x06];
     let mut cave = [0u8; 26];
     assert!(build_amd_cpuid_spoof_cave(
-        &mut site, &mut cave, 0xc4_dc00, 0x3e_7db5, 0x3e_7dbe, 0x10b_f14c, 0x10b_f14d, 0x10b_f150,
+        &mut site, &mut cave, 0xc4_dc00, 0x3e_7db5, 0x3e_7dbe, 0x10b_f14c, 0x10b_f14d, 0x10b_f150, HASWELL,
     ));
     assert_eq!(site[0], 0xe9);
     assert_eq!(site[5..7], [0x90, 0x90]);
@@ -395,11 +396,31 @@ fn relocates_stub_blobs_amd_cpuid_cave_and_markers() {
     assert_eq!((cave[0], cave[1], cave[6]), (0xc6, 0x05, 0x06));
     assert_eq!((cave[7], cave[8], cave[13]), (0xc6, 0x05, 0x3c));
     assert_eq!((cave[14], cave[15], cave[20]), (0xc6, 0x05, 0x03));
+    assert!(!intel_needs_cpuid_spoof(0x0002_06a7), "the kernel must know the family it is told");
     assert_eq!(cave[21], 0xe9);
     assert_eq!(
         i32::from_le_bytes(cave[22..26].try_into().unwrap()),
         (0x3e_7dbei64 - (0xc4_dc00i64 + 26)) as i32
     );
+
+    // the same cave as Westmere: only the model and stepping bytes differ
+    let mut w_site = [0x80u8, 0x3d, 0, 0, 0, 0, 0x06];
+    let mut w_cave = [0u8; 26];
+    assert!(build_amd_cpuid_spoof_cave(
+        &mut w_site, &mut w_cave, 0xc4_dc00, 0x3e_7db5, 0x3e_7dbe, 0x10b_f14c, 0x10b_f14d, 0x10b_f150, WESTMERE,
+    ));
+    assert_eq!(w_site, site);
+    assert_eq!((w_cave[6], w_cave[13], w_cave[20]), (0x06, 0x2c, 0x02));
+    let mut want = cave;
+    want[13] = 0x2c;
+    want[20] = 0x02;
+    assert_eq!(w_cave, want);
+
+    // Westmere only without AVX (leaf 1 ecx bit 28), Sandy Bridge without AVX2 (leaf 7 ebx bit 5)
+    let (avx, avx2) = (1u32 << 28, 1u32 << 5);
+    assert_eq!(spoof_model(!avx, 0), WESTMERE); // Silvermont, Airmont, Goldmont, Tremont
+    assert_eq!(spoof_model(avx, !avx2), SANDY_BRIDGE); // AMD before Excavator: told Haswell, the shell died of an illegal instruction
+    assert_eq!(spoof_model(avx, avx2), HASWELL); // Gracemont, every newer Core, Zen
 
     // which intel cpus the kernel refuses (leaf 1 eax values)
     assert_eq!(cpuid_family_model(0x000b_0671), (6, 0xb7));
@@ -517,7 +538,7 @@ const ROCKET: u32 = 0x000a_0671;
 const ALDER: u32 = 0x0009_0672;
 const RAPTOR_U: u32 = 0x000b_06a3;
 const N3710: u32 = 0x0004_06c4;
-const HASWELL: u32 = 0x0003_06c3;
+const HASWELL_CPU: u32 = 0x0003_06c3;
 const COMET: u32 = 0x000a_0655;
 
 fn intel(leaf1_eax: u32, hybrid: bool, per_core: u32, threads: u32, listed: Option<u32>) -> IntelTopology {
@@ -530,7 +551,7 @@ fn intel_processors_unknown_to_the_kernel_take_the_msr_patches() {
         assert!(intel_takes_msr_patches(eax, false), "{eax:#x}");
     }
     // the processors the kernel knows: only where the install asks for it, as before
-    for eax in [HASWELL, COMET] {
+    for eax in [HASWELL_CPU, COMET] {
         assert!(!intel_takes_msr_patches(eax, false), "{eax:#x}");
         assert!(intel_takes_msr_patches(eax, true), "{eax:#x}");
     }
@@ -548,7 +569,7 @@ fn hybrid_intel_processors_get_the_flat_topology() {
     assert_eq!(intel(TIGER, false, 2, 8, Some(8)), IntelTopology::Kernel);
     assert_eq!(intel(ROCKET, false, 2, 16, None), IntelTopology::Kernel);
     // processors the kernel knows are never touched
-    assert_eq!(intel(HASWELL, false, 2, 8, Some(4)), IntelTopology::Kernel);
+    assert_eq!(intel(HASWELL_CPU, false, 2, 8, Some(4)), IntelTopology::Kernel);
     assert_eq!(intel(COMET, false, 2, 20, Some(8)), IntelTopology::Kernel);
 }
 
@@ -564,7 +585,7 @@ fn leaf15_patch_only_where_the_kernel_would_divide_by_zero() {
     assert!(tsc_leaf15_patch(COMET, 0x16, 0, 0, 0).is_none());
     // spoofed to Haswell, or Haswell: the kernel never reads the leaf
     assert!(tsc_leaf15_patch(TIGER, 0x1b, 0, 0, hz).is_none());
-    assert!(tsc_leaf15_patch(HASWELL, 0xd, 0, 0, hz).is_none());
+    assert!(tsc_leaf15_patch(HASWELL_CPU, 0xd, 0, 0, hz).is_none());
 }
 
 #[test]
@@ -596,4 +617,39 @@ fn patches_that_do_not_fit_the_kernel_are_named_before_the_start() {
         let bad = patches_out_of_place(&lists, |pa, n| if pa == gone - KBASE { other } else { fits(pa, n) });
         assert_eq!(bad.iter().map(|p| p.va).collect::<Vec<_>>(), [gone]);
     }
+}
+
+/// the code of the F16C site: rax = cpuid features, r15 = what goes into the comm page
+fn f16c_code(code: &[u8], features: u64) -> u64 {
+    assert_eq!(code[..10], [0x49, 0x89, 0xc7, 0x49, 0xc1, 0xef, 0x23, 0x41, 0x81, 0xe7]);
+    u64::from((features >> 35) as u32 & u32::from_le_bytes(code[10..14].try_into().unwrap()))
+}
+
+#[test]
+fn f16c_patch_clears_one_bit_and_refuses_other_bytes() {
+    const F16C: u64 = 1 << 61; // cpuid leaf 1, ecx bit 29
+    const K_HAS_F16C: u64 = 0x0400_0000;
+    let p = &F16C_PATCHES[0];
+    assert_eq!(f16c_code(p.expect, F16C), K_HAS_F16C);
+    assert_eq!(f16c_code(p.expect, !F16C), 0, "the site is about another feature");
+    let mut site = p.expect.to_vec();
+    assert_eq!(apply_patch_in_buf(&mut site, p.va, p), PatchOutcome::Applied);
+    assert_eq!(f16c_code(&site, u64::MAX), 0);
+    assert_eq!(apply_patch_in_buf(&mut site, p.va, p), PatchOutcome::AlreadyApplied);
+    // the neighbour with the same shape (RDRAND: another shift, another register) and any changed byte stay as they are
+    for i in 0..p.expect.len() {
+        let mut other = p.expect.to_vec();
+        other[i] ^= 0x10;
+        let before = other.clone();
+        assert_eq!(apply_patch_in_buf(&mut other, p.va, p), PatchOutcome::SkippedBytesDiffer);
+        assert_eq!(other, before);
+    }
+}
+
+#[test]
+fn f16c_patch_is_left_out_only_when_asked() {
+    assert_eq!(f16c_patches("-v keepsyms=1").len(), 1);
+    assert_eq!(f16c_patches("anxf16c=0").len(), 1);
+    assert_eq!(f16c_patches("anxf16c=10").len(), 1);
+    assert!(f16c_patches("-v anxf16c=1 serial=3").is_empty());
 }

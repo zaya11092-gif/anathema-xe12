@@ -3,11 +3,11 @@
 //! collection is written and read back before the record names it, and a record is one sector written over in place.
 
 use anathema_media::hash::sha256;
-use anathema_update::blockdev::Dev;
 use anathema_update::esp::EspOpener;
-use anathema_update::updater::{open_fs, remove_if, whole};
+use anathema_update::updater::{open_fs, remove_if, whole, Root, Untouched};
 use anathema_xboot::added::{self, Record, KEPT, PLACES, RECORD_LEN, TRIAL};
-use std::io::{Seek, SeekFrom, Write};
+use anathema_xboot::panicloop;
+use std::io::{Read, Seek, SeekFrom, Write};
 
 pub const USUAL: &str = "anathema/xkc.bin";
 /// Left free for the loader's own notes.
@@ -25,31 +25,23 @@ impl From<String> for Fault {
     }
 }
 
-/// Reading the free space makes the FAT library write it down: not on a partition nobody allowed us to change yet.
-struct Untouched<'a>(&'a dyn EspOpener);
-struct Unwritten(Box<dyn Dev>);
-impl EspOpener for Untouched<'_> {
-    fn open(&self) -> Result<Box<dyn Dev>, String> {
-        Ok(Box::new(Unwritten(self.0.open()?)))
-    }
-}
-impl std::io::Read for Unwritten {
-    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(b)
-    }
-}
-impl Seek for Unwritten {
-    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-        self.0.seek(to)
-    }
-}
-impl Write for Unwritten {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.seek(SeekFrom::Current(b.len() as i64))?;
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+/// `whole`, but what the drive (not the file system on it) has against reading is an error.
+fn or_the_drive_failed(root: &Root, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let read = || -> std::io::Result<_> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        for e in root.open_dir(dir)?.iter() {
+            let e = e?;
+            if e.is_file() && e.file_name().eq_ignore_ascii_case(name) {
+                let mut b = Vec::new();
+                e.to_file().read_to_end(&mut b)?;
+                return Ok((b.len() as u64 == e.len()).then_some(b));
+            }
+        }
+        Ok(None)
+    };
+    match read() {
+        Err(e) if e.raw_os_error().is_none() => Ok(None),
+        r => r,
     }
 }
 
@@ -66,8 +58,12 @@ impl Boot<'_> {
         Ok(data)
     }
 
+    /// The record in `path`. A drive that fails to read it is an error: `None` lets go of the collection it names. One that
+    /// is cut short or says nothing is `None`, for the loader too.
     pub fn record(&self, path: &str) -> Result<Option<Record>, String> {
-        Ok(self.read(path)?.and_then(|r| Record::parse(&r)))
+        let fs = open_fs(self.0)?;
+        let data = or_the_drive_failed(&fs.root_dir(), path).map_err(|e| format!("Could not read {path}: {e}"))?;
+        Ok(data.and_then(|r| Record::parse(&r)))
     }
 
     /// Writes over the record in place. A new file starts switched off, so that its first use is one sector too.
@@ -101,6 +97,38 @@ impl Boot<'_> {
         Ok(())
     }
 
+    /// How the last starts went, by the loader's own count. None: it has not written one, or half of one.
+    pub fn starts(&self) -> Result<Option<panicloop::Record>, String> {
+        Ok(self.read(panicloop::RECORD)?.and_then(|r| panicloop::Record::parse(&r)))
+    }
+
+    /// This start is good. True: it had to be written.
+    pub fn close_start(&self) -> Result<bool, String> {
+        let r = self.starts()?.unwrap_or_default();
+        if !r.is_open() {
+            return Ok(false);
+        }
+        self.set_record(panicloop::RECORD, &r.closed().text())?;
+        Ok(true)
+    }
+
+    pub fn put_starts(&self, r: &panicloop::Record) -> Result<(), String> {
+        self.set_record(panicloop::RECORD, &r.text())
+    }
+
+    /// The next start uses all drivers again.
+    pub fn use_all(&self) -> Result<(), String> {
+        match self.starts()? {
+            Some(r) if r != r.all_on() => self.set_record(panicloop::RECORD, &r.all_on().text()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the record on the drive says so.
+    pub fn all_on(&self) -> bool {
+        matches!(self.starts(), Ok(Some(r)) if r == r.all_on())
+    }
+
     pub fn off(&self, path: &str) -> Result<(), String> {
         match self.read(path)? {
             None => Ok(()),
@@ -126,9 +154,13 @@ impl Boot<'_> {
     /// Puts `xkc` into the free place and names it in `path`, with no start counted yet.
     pub fn put(&self, path: &str, xkc: &[u8], base: &str, names: &str) -> Result<(), Fault> {
         // what a power cut left half removed would share its space with the new file
-        if let Err(e) = self.0.open().and_then(anathema_fat::Fat::open).and_then(|mut f| f.mend()) {
-            return Err(Fault::Other(e));
-        }
+        let mut fat = self.0.open().and_then(anathema_fat::Fat::open)?;
+        fat.mend()?;
+        // The folder grows before the new names are written, in an order that a cut may stop anywhere. Failing is no
+        // reason to stop: writing them says better what is wrong
+        let new: usize = [PLACES[0], PLACES[1], TRIAL, KEPT].iter().map(|p| anathema_fat::places(p)).sum();
+        let _ = fat.room("anathema", new, &mut || self.0.settle());
+        drop(fat);
         // a waiting trial may point at the place that is written now
         self.off(TRIAL)?;
         let place = self.free_place()?;
@@ -178,9 +210,10 @@ impl Boot<'_> {
 
     /// Takes away collections no record names.
     pub fn tidy(&self) -> Result<(), String> {
-        let used: Vec<String> = [TRIAL, KEPT].iter().filter_map(|p| self.record(p).ok().flatten()).map(|r| r.file).collect();
+        // a record that can't be read may name one of them: then nothing is taken away
+        let used = [self.record(TRIAL)?, self.record(KEPT)?].map(|r| r.map(|r| r.file));
         let fs = open_fs(self.0)?;
-        let r = PLACES.iter().filter(|p| !used.iter().any(|u| u == *p)).try_for_each(|p| remove_if(&fs.root_dir(), p));
+        let r = PLACES.iter().filter(|p| !used.iter().any(|u| u.as_deref() == Some(**p))).try_for_each(|p| remove_if(&fs.root_dir(), p));
         fs.unmount().map_err(text)?;
         r?;
         self.0.settle()

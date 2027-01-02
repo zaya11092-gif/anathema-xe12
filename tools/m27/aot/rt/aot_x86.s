@@ -69,6 +69,21 @@ Lenter_resume:
 	.globl _aot_enter_end
 _aot_enter_end:
 
+# u64 aot_own_call(a, b, c, d, fn, vcall *k): fn(a, b, c, d), with k at [rbp-8] for who asks what it was given
+	.globl _aot_own_call
+	.p2align 4
+_aot_own_call:
+	push rbp
+	mov rbp, rsp
+	push r9
+	push r9
+	call r8
+	.globl _aot_own_ret
+_aot_own_ret: # aot_swhook.c knows this call by the 8 bytes that follow, a nop
+	.byte 0x0f, 0x1f, 0x84, 0x00, 0x6d, 0x32, 0x37, 0x6f
+	leave
+	ret
+
 # void aot_xcall(xframe *f)
 	.globl _aot_xcall
 	.p2align 4
@@ -118,6 +133,8 @@ _aot_xcall:
 	mov r14, [rbx+72]
 	mov rax, [rbx+48]
 	call qword ptr [rbx+80]
+	.globl _aot_xcall_ret
+_aot_xcall_ret: # aot_swhook.c knows a call of translated code by the 14 bytes that follow
 	mov [rbx+240], rax
 	mov [rbx+248], rdx
 	mov [rbx+256], rcx

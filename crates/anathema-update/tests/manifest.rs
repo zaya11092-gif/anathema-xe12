@@ -365,3 +365,45 @@ fn macos_build_is_shape_checked_and_only_for_system_updates() {
         rejects(v);
     }
 }
+
+#[test]
+fn the_list_of_a_whole_system_has_one_place() {
+    let sha = "0".repeat(64);
+    let file = |name: &str, target: &str, component: &str| format!(r#"{{"name":"{name}","target":"{target}","sha256":"{sha}","size":3,"component":"{component}"}}"#);
+    let with = |kind: &str, files: &[String]| parse(format!(r#"{{"format":1,{kind}"version":"0.2.0","files":[{}]}}"#, files.join(",")).as_bytes());
+    let (kc, list) = (file("xkc.bin", "esp:anathema/xkc.bin", "kexts"), file("parts.json", "system:parts.json", "system"));
+    assert!(with("", &[kc.clone(), list.clone()]).is_ok());
+    assert!(with("", &[list.clone()]).unwrap_err().contains("needs a kext collection"));
+    assert!(with("", &[kc.clone(), list.clone(), file("programs.tar", "programs:programs.tar", "programs")]).unwrap_err().contains("not both"));
+    assert!(with("", &[kc.clone(), file("other.json", "system:parts.json", "system")]).is_err());
+    assert!(with("", &[kc.clone(), file("parts.json", "system:parts.json", "other")]).is_err());
+    assert!(with("", &[kc.clone(), file("parts.json", "system:other.json", "system")]).is_err());
+    assert!(with(r#""kind":"app","#, &[list]).is_err());
+}
+
+#[test]
+fn what_a_driver_says_about_itself_is_optional_and_checked() {
+    let mut v = drivers();
+    for (k, x) in [("level", json!("approved")), ("title", json!("My Network")), ("version", json!("1.2")), ("about", json!("Wired.")), ("macos", json!(["26C62", "27A1a"]))] {
+        v["files"][0][k] = x;
+    }
+    let m = accepts(&v);
+    assert_eq!((m.files[0].level.as_deref(), m.files[0].title.as_deref(), m.files[0].macos.as_ref().map(Vec::len)), (Some("approved"), Some("My Network"), Some(2)));
+    for (k, x) in [
+        ("level", json!("new")),
+        ("title", json!("")),
+        ("title", json!("a".repeat(65))),
+        ("version", json!("1\n2")),
+        ("about", json!("a".repeat(301))),
+        ("macos", json!([])),
+        ("macos", json!(["27.3"])),
+    ] {
+        let mut v = drivers();
+        v["files"][0][k] = x;
+        rejects(v);
+    }
+    // nothing else may claim them
+    let mut v = good();
+    v["files"][0]["level"] = json!("approved");
+    assert!(rejects(v).contains("only drivers"));
+}

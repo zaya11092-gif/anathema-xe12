@@ -211,7 +211,7 @@ resizable is a native choice (section 9). The layout rules below hold at every s
 |  o Confirm                                         | links      buttons ||
 |  o Write & verify                                  +--------------------+|
 |  o Done                                                                  |
-|  Windows                                                                  |
+|  Windows  /  Beta 1                                                      |
 |  Version 1.2.3                                                           |
 +--------------------------------------------------------------------------+
 ```
@@ -225,7 +225,7 @@ resizable is a native choice (section 9). The layout rules below hold at every s
   - Now: 12 x 12 square, `ink` fill, 2 px `ink` border. Name `ink`, bold.
   - Done: 8 x 8 square, `muted` fill, centred in the 12 x 12 slot. Name `muted`, regular.
   - Later: 12 x 12 square, `desk` fill, 2 px `muted` border. Name `muted`, regular.
-- **Sidebar footer** (two lines, `sys-small`, `muted`): `{OS}` and `Version {x.y.z}`. The version line
+- **Sidebar footer** (two lines, `sys-small`, `muted`): `{OS}  /  Beta 1` and `Version {x.y.z}`. The version line
   is the installer's own version, always shown **(from macOS and CONTRACT.md)**.
 - **Headline**: `voice-headline`, `ink`, right aligned above the panel, 4 from the right edge, 16 above the panel.
   One line, never wraps, never truncates. If it does not fit, it drops to 38 first.
@@ -601,8 +601,17 @@ Body:
 5. Rule.
 6. Tick: **Writing erases the drive I choose. All files, other systems and partitions on it will be permanently lost.
    I have a backup.**
-7. `voice-body`: **Type {confirm} to confirm you want to erase this {size} drive.** `{confirm}` is the drive name and
-   the end of its serial number, as the helper gives it. Field with placeholder `Name and end of serial number`. Under it `voice-small` `muted`: **Type it exactly, including capitals and spaces.**
+7. `voice-body`: **Type the line below to confirm you want to erase this {size} drive.** Under it, on its own line,
+   `{confirm}` in Martian Mono at 20 (the one exception to its single size, so 0 O, 1 I l, 2 Z, 5 S and 8 B can be told
+   apart): the drive name and the end of its serial number, as the helper gives it. Field with placeholder
+   `Name and end of serial number`, typed text in Martian Mono. Under it the field's problem line (5.5), shown once as
+   much is typed as is asked for and it does not count:
+   **That doesn’t match. Compare it with the line above, one character at a time.** or, when the entry could also mean
+   another attached drive, **Another drive looks almost the same. Type it exactly as shown, capitals included.**
+
+   What counts: the text itself; or one that differs only by capitals, spaces at the ends or the
+   look-alikes above, while no other attached drive could be meant by it. The helper is always given its own text and
+   compares exactly. The cases are in `apps/shared/confirm-cases.json`, run by all three apps' tests.
 8. `voice-small` `muted`: `{ADMIN_PROMPT}` **You can’t cancel once writing starts.**
 
 `{ADMIN_PROMPT}`:
@@ -613,7 +622,7 @@ Body:
 | macOS | macOS will ask for your password. |
 | Linux | Your system will ask you to approve this. |
 
-Footer: Back, danger **Erase and write** (disabled until the tick is on and the text matches exactly, spaces around it ignored). No Return key
+Footer: Back, danger **Erase and write** (disabled until the tick is on and what was typed counts, see 7). No Return key
 default. Before writing starts, the drive list is read again. If the drive is gone or changed, stop with the
 `drive-gone` error (7.1).
 

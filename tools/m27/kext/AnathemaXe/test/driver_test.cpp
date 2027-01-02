@@ -362,8 +362,9 @@ int main(int argc, char **argv) {
     }
     SECTION("the chips of the list start and tell a program what is fused; any other one is left alone");
     {   // a7a8 as reported from an i5-13420H: 3 dual subslices, 48 EUs (0x9134: a set bit is a pair of EUs that is off), 1400 MHz.
-        // Which three of the subslices is not known, nor are a7ad's values: those are made up
-        const struct { uint16_t device; uint32_t dss, euOff, cap; unsigned eus, mhz; } cs[] = {{0xa7ad, 0x0f, 0, 0x00060d1a, 64, 1300}, {0xa7a8, 0x07, 0, 0x00060d1c, 48, 1400}, {0x9a40, 0x07, 0, 0x00060d1a, 48, 1300}, {0x9a49, 0x07, 0, 0x00060d1a, 48, 1300}, {0x9a78, 0x07, 0, 0x00060d1a, 48, 1300}, {0x46a6, 0x07, 0, 0x00060d1a, 48, 1300}, {0x46a8, 0x07, 0, 0x00060d1a, 48, 1300}, {0x4626, 0x07, 0, 0x00060d1a, 48, 1300}, {0x4628, 0x07, 0, 0x00060d1a, 48, 1300}};
+        // Which three of the subslices is not known, nor are the other chips' values: those are made up (46a8: the whole chip, 96 EUs, 1250 MHz, as Intel
+        // lists an i7-1265U)
+        const struct { uint16_t device; uint32_t dss, euOff, cap; unsigned eus, mhz; } cs[] = {{0xa7ad, 0x0f, 0, 0x00060d1a, 64, 1300}, {0xa7a8, 0x07, 0, 0x00060d1c, 48, 1400}, {0x9a40, 0x07, 0, 0x00060d1a, 48, 1300}, {0x9a49, 0x07, 0, 0x00060d1a, 48, 1300}, {0x9a78, 0x07, 0, 0x00060d1a, 48, 1300}, {0x46a6, 0x07, 0, 0x00060d1a, 48, 1300}, {0x46a8, 0x3f, 0, 0x00060d19, 96, 1250}, {0x4626, 0x07, 0, 0x00060d1a, 48, 1300}, {0x4628, 0x07, 0, 0x00060d1a, 48, 1300}};
         for (auto &c : cs) {
             Fresh f; slot->device = c.device; f.c.r[0x913c] = c.dss; f.c.r[0x9134] = c.euOff; f.c.r[0x145998] = c.cap; auto *d = load();
             CHECK(d, "%04x does not start", c.device); if (!d) continue;

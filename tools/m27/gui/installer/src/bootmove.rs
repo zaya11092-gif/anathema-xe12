@@ -8,7 +8,7 @@
 use crate::efi;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const FALLBACK: &str = "EFI/BOOT/BOOTX64.EFI";
 /// the loader beside the start menu, where the updater looks for it
@@ -28,11 +28,13 @@ pub struct Esp {
     pub first_lba: u64,
     pub sectors: u64,
     pub unique: [u8; 16],
+    /// what its entry is called: `efi::EARLIER` for one that stayed beside a newer installation
+    pub label: &'static str,
 }
 
 impl Esp {
     pub fn option(&self, path: &str) -> Vec<u8> {
-        efi::load_option(efi::LABEL, self.number, self.first_lba, self.sectors, self.unique, path)
+        efi::load_option(self.label, self.number, self.first_lba, self.sectors, self.unique, path)
     }
 }
 
@@ -46,25 +48,79 @@ pub fn settings(other: &efi::Loader, name: &str, macos_first: bool) -> String {
     format!("default={}\nname={name}\npart={part}\npath=\\{}\n", if macos_first { "macos" } else { "other" }, other.path.trim_start_matches('\\'))
 }
 
+/// Whether our start menu is what the PC starts with: when the person chose macOS, and always when the other system is a
+/// macOS of ours, as both are then chosen there (`macos_first` only says which one the menu goes to by itself).
+pub fn menu_first(other: &str, macos_first: bool) -> bool {
+    macos_first || crate::model::is_macos_of_ours(other)
+}
+
 /// The start menu says who it is.
 pub fn is_menu(bytes: &[u8]) -> bool {
     bytes.windows(19).any(|w| w == b"anathema-start-menu")
 }
 
-/// `start.cfg` where the menu has nothing of another drive to start: it asks at every start, or counts down to macOS.
-pub fn unread_settings(on: &str, old: bool, macos: bool) -> String {
-    let on: String = on.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).take(80).collect();
-    format!("unread={}\nwhy={}\ndefault={}\n", if on.trim().is_empty() { "A drive" } else { &on }, if old { "old" } else { "read" }, if macos { "macos" } else { "ask" })
+/// What the start menu looks for to tell whether the drives it asks about are still there.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KnownBy {
+    /// their partitions
+    pub seen: Vec<[u8; 16]>,
+    /// how large those are (in bytes) that show no partition: one that could not be read shows nothing else
+    pub sizes: Vec<u64>,
 }
 
-/// A file that is whole or not there: written beside, flushed, read back, then given its name.
+/// `start.cfg` where the menu has nothing of another drive to start: it asks at every start, or counts down to macOS.
+/// `known`: how the menu finds the drives meant; it counts down when none of them can be read any more, or is in the PC.
+/// More lines than the menu reads are none at all: a list that is cut short could miss the drive that is still there.
+pub fn unread_settings(on: &str, old: bool, macos: bool, known: &KnownBy) -> String {
+    let on: String = on.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).take(80).collect();
+    let seen = known.seen.iter().map(|id| format!("seen={}\n", id.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    let ids: String = if known.seen.len() + known.sizes.len() > 40 { String::new() } else { seen.chain(known.sizes.iter().map(|s| format!("size={s}\n"))).collect() };
+    format!("unread={}\nwhy={}\ndefault={}\n{ids}", if on.trim().is_empty() { "A drive" } else { &on }, if old { "old" } else { "read" }, if macos { "macos" } else { "ask" })
+}
+
+/// The name a file of ours has while it is written. The second number is worked out from the first, so a name that some
+/// other program happened to choose does not fit, and one that fits is ours however little of the file was written.
+fn beside_name(n: u16) -> String {
+    let check = format!("anathema writes {n:04x}").bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!("anathema-{n:04x}{check:08x}.new")
+}
+
+fn is_beside_name(name: &str) -> bool {
+    name.get(9..13).and_then(|n| u16::from_str_radix(n, 16).ok()).is_some_and(|n| beside_name(n) == name)
+}
+
+/// Removes what a power cut left of `put`. Up to 0.2.0 its file was called PUT.NEW, which anybody could choose: that one
+/// goes only when it is our loader or our start menu.
+fn tidy(root: &Path) -> Vec<String> {
+    let mut said = vec![];
+    for folder in ["EFI/BOOT", "EFI/Anathema", "anathema"] {
+        for e in fs::read_dir(root.join(folder)).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let earlier = || name == "PUT.NEW" && fs::read(e.path()).is_ok_and(|b| is_our_loader(&b) || is_menu(&b));
+            if e.file_type().is_ok_and(|t| t.is_file()) && (is_beside_name(&name) || earlier()) && fs::remove_file(e.path()).is_ok() {
+                said.push(format!("{folder}/{name}, left half written by a power cut, was removed"));
+            }
+        }
+    }
+    said
+}
+
+/// A file that is whole or not there: written beside, flushed, read back, then given its name. A name that is taken is
+/// passed over, never written to.
 fn put(root: &Path, to: &str, bytes: &[u8]) -> Result<(), String> {
     let to = root.join(to);
     let dir = to.parent().expect("a file in a folder");
     fs::create_dir_all(dir).map_err(|e| format!("making a folder: {e}"))?;
-    let beside: PathBuf = dir.join("PUT.NEW");
-    let write = || -> std::io::Result<()> {
-        let mut f = fs::File::create(&beside)?;
+    let new = |n| {
+        let beside = dir.join(beside_name(n));
+        match fs::File::create_new(&beside) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            made => Some(made.map(|f| (f, beside))),
+        }
+    };
+    let failed = |e: std::io::Error| format!("writing {}: {e}", to.display());
+    let (mut f, beside) = (0..16).find_map(new).ok_or_else(|| format!("writing {}: files of another program have all the names for it. Remove them from this folder", to.display()))?.map_err(failed)?;
+    let mut write = || -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         if fs::read(&beside)? != bytes {
@@ -73,7 +129,10 @@ fn put(root: &Path, to: &str, bytes: &[u8]) -> Result<(), String> {
         fs::rename(&beside, &to)?;
         fs::File::open(dir)?.sync_all()
     };
-    write().map_err(|e| format!("writing {}: {e}", to.display()))
+    write().map_err(|e| {
+        let _ = fs::remove_file(&beside);
+        failed(e)
+    })
 }
 
 /// Our loader says who it is: its log prefix, and the UTF-16 path of the kernel it loads.
@@ -116,7 +175,7 @@ fn set_order(vars: &Path, wanted: &[u16]) -> Result<(), String> {
 pub fn choose(root: &Path, vars: &Path, esp: Esp, menu: &[u8], other: &efi::Loader, name: &str, macos_first: bool) -> Result<(efi::Arranged, Vec<String>), String> {
     let mut arranged = None;
     let said = place(root, vars, menu, settings(other, name, macos_first), |said| {
-        let done = efi::arrange(vars, &esp.option(efi::OWN_PATH), esp.unique, other, macos_first)?;
+        let done = efi::arrange(vars, &esp.option(efi::OWN_PATH), esp.unique, other, menu_first(name, macos_first))?;
         said.push(format!("boot entries: Anathema Boot{:04X}, {} Boot{:04X}; {}", done.ours, other.label, done.other, if done.kept { "the order is as chosen" } else { "the PC did not keep the chosen order, the old one is back" }));
         arranged = Some(done);
         Ok(())
@@ -126,8 +185,9 @@ pub fn choose(root: &Path, vars: &Path, esp: Esp, menu: &[u8], other: &efi::Load
 
 /// The same where there is nothing of the other drive to start: ours is listed last and the menu asks, or goes to
 /// macOS.
-pub fn choose_unread(root: &Path, vars: &Path, esp: Esp, menu: &[u8], on: &str, old: bool, macos: bool) -> Result<Vec<String>, String> {
-    place(root, vars, menu, unread_settings(on, old, macos), |said| match efi::add_listed(vars, &esp.option(efi::OWN_PATH), esp.unique) {
+#[allow(clippy::too_many_arguments)]
+pub fn choose_unread(root: &Path, vars: &Path, esp: Esp, menu: &[u8], on: &str, old: bool, macos: bool, known: &KnownBy) -> Result<Vec<String>, String> {
+    place(root, vars, menu, unread_settings(on, old, macos, known), |said| match efi::add_listed(vars, &esp.option(efi::OWN_PATH), esp.unique) {
         crate::model::BootEntry::Listed { number } => {
             said.push(format!("boot entry Boot{number:04X} is last in the boot order"));
             Ok(())
@@ -145,6 +205,7 @@ fn place(root: &Path, vars: &Path, menu: &[u8], settings: String, entries: impl 
         return Err("our loader is not on this boot partition. Nothing was changed".into());
     }
     let mut said: Vec<String> = efi::snapshot(vars).into_iter().map(|l| format!("before: {l}")).collect();
+    said.extend(tidy(root));
     let saved = root.join(SAVED);
     if let Some(o) = order(vars).filter(|_| !saved.exists()) {
         let text: Vec<String> = o.iter().map(|n| format!("{n:04X}")).collect();
@@ -180,6 +241,7 @@ pub fn move_back(root: &Path, vars: &Path, esp: Esp) -> Result<Vec<String>, Stri
         return Err(format!("there is another system's file at {FALLBACK}. Nothing was changed"));
     }
     let mut said: Vec<String> = efi::snapshot(vars).into_iter().map(|l| format!("before: {l}")).collect();
+    said.extend(tidy(root));
     if !at_fallback {
         copy(root, OWN, FALLBACK)?;
         said.push(format!("the loader was copied to {FALLBACK}: the PC can start this drive by itself again, and may do so first"));
@@ -209,8 +271,9 @@ pub fn move_back(root: &Path, vars: &Path, esp: Esp) -> Result<Vec<String>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
-    const ESP: Esp = Esp { number: 1, first_lba: 2048, sectors: 409_600, unique: [7; 16] };
+    const ESP: Esp = Esp { number: 1, first_lba: 2048, sectors: 409_600, unique: [7; 16], label: efi::LABEL };
 
     fn loader() -> Vec<u8> {
         let mut b = b"MZ....anathema-xboot: ....".to_vec();
@@ -274,6 +337,27 @@ mod tests {
         assert!(!root.join(MENU).exists() && !root.join("EFI/BOOT/.contentVisibility").exists());
         assert_eq!(order(&vars), Some(vec![1, 0]));
         assert_eq!(fs::read(vars.join(efi::entry_file(1))).unwrap(), efi::variable(&ESP.option(efi::LOADER_PATH)));
+    }
+
+    /// Beside another macOS of ours our menu is first whichever of the two is chosen: the choice is what it counts down to.
+    #[test]
+    fn with_another_macos_of_ours_the_menu_is_what_starts() {
+        let (root, vars) = beta1("two-of-ours");
+        let other = efi::Loader { label: efi::EARLIER.into(), partition: 3, first_lba: 2048, sectors: 409_600, unique: [2; 16], path: efi::LOADER_PATH.into(), mbr: false };
+        let (done, _) = choose(&root, &vars, ESP, THE_MENU, &other, "Earlier macOS (100 GB) on a drive", false).unwrap();
+        assert_eq!(order(&vars).unwrap()[..2], [done.ours, done.other]);
+        assert!(fs::read_to_string(root.join(SETTINGS)).unwrap().starts_with("default=other\nname=Earlier macOS"));
+    }
+
+    /// The earlier installation's own entry starts its copy at the removable path: it is used, no second one is made.
+    #[test]
+    fn an_earlier_macos_keeps_its_one_boot_entry() {
+        let (root, vars) = beta1("one-entry");
+        let theirs = efi::load_option(efi::EARLIER, 3, 2048, 409_600, [2; 16], "\\EFI\\BOOT\\BOOTX64.EFI");
+        fs::write(vars.join(efi::entry_file(5)), efi::variable(&theirs)).unwrap();
+        let other = efi::Loader { label: "Earlier macOS (100 GB) on a drive".into(), partition: 3, first_lba: 2048, sectors: 409_600, unique: [2; 16], path: "\\EFI\\Anathema\\BOOTX64.EFI".into(), mbr: false };
+        let (done, _) = choose(&root, &vars, ESP, THE_MENU, &other, "Earlier macOS (100 GB) on a drive", false).unwrap();
+        assert_eq!(done.other, 5);
     }
 
     /// An old update helper writes a new loader over the menu: it is the one that is kept when the choice is made again.
@@ -353,5 +437,88 @@ mod tests {
         assert!(can_start(&root, &vars));
         fs::write(vars.join(efi::entry_file(1)), efi::variable(&ESP.option(efi::LOADER_PATH))).unwrap();
         assert!(can_start(&root, &vars));
+    }
+
+    /// Everything in the folders `put` writes to, with its contents.
+    fn all(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let folders = ["EFI/BOOT", "EFI/Anathema", "anathema"].into_iter().flat_map(|d| fs::read_dir(root.join(d)).into_iter().flatten().flatten());
+        let mut all: Vec<_> = folders.map(|e| (e.path(), fs::read(e.path()).unwrap())).collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn the_name_while_writing_is_one_nobody_else_would_use() {
+        let names: std::collections::HashSet<String> = (0..=u16::MAX).map(beside_name).collect();
+        assert_eq!(names.len(), 1 << 16);
+        assert!(names.iter().all(|n| is_beside_name(n) && n.starts_with("anathema-") && n.len() == 25));
+        let one = beside_name(7);
+        let mut others: Vec<String> = ["PUT.NEW", "", "anathema-", "anathema-0007.new", "BOOTX64.EFI.new", "anathema-000700000000.new", "anathema-\u{e4}\u{e4}\u{e4}\u{e4}.new"].map(String::from).into();
+        others.extend([one.to_uppercase(), format!("{one}.old"), format!("x{one}")]);
+        // one character changed, at every place
+        others.extend((0..one.len()).map(|i| format!("{}{}{}", &one[..i], if &one[i..=i] == "0" { "1" } else { "0" }, &one[i + 1..])));
+        assert_eq!(others.iter().filter(|n| is_beside_name(n)).count(), 0);
+    }
+
+    #[test]
+    fn a_file_of_somebody_elses_is_never_written_over() {
+        let (root, vars) = beta1("taken");
+        let theirs = |n: u16| root.join("anathema").join(beside_name(n));
+        fs::write(root.join("EFI/BOOT/PUT.NEW"), b"of another system").unwrap();
+        fs::write(root.join("anathema/anathema-000000000000.new"), b"too").unwrap();
+        let before = all(&root);
+        pick(&root, &vars, false).unwrap();
+        move_back(&root, &vars, ESP).unwrap();
+        assert_eq!(all(&root), before);
+        // even at the very name: the next one is taken, and with none left it stops and says so
+        (0..15).for_each(|n| fs::write(theirs(n), b"theirs").unwrap());
+        super::put(&root, SETTINGS, b"x").unwrap();
+        assert_eq!(fs::read(root.join(SETTINGS)).unwrap(), b"x");
+        assert!(!theirs(15).exists());
+        fs::write(theirs(15), b"theirs").unwrap();
+        let before = all(&root);
+        assert!(super::put(&root, SETTINGS, b"y").unwrap_err().contains("another program"));
+        assert_eq!(all(&root), before);
+    }
+
+    #[test]
+    fn what_a_power_cut_left_of_ours_goes_at_the_next_run() {
+        for back in [false, true] {
+            let (root, vars) = beta1(if back { "leftback" } else { "left" });
+            pick(&root, &vars, false).unwrap();
+            let clean = all(&root);
+            // cut before anything was written, in the middle, and just before it got its name
+            fs::write(root.join("anathema").join(beside_name(0)), b"").unwrap();
+            fs::write(root.join("EFI/BOOT").join(beside_name(0)), &THE_MENU[..9]).unwrap();
+            fs::write(root.join("EFI/Anathema").join(beside_name(1)), loader()).unwrap();
+            fs::write(root.join("EFI/Anathema/PUT.NEW"), loader()).unwrap();
+            fs::write(root.join("EFI/BOOT/PUT.NEW"), THE_MENU).unwrap();
+            if back {
+                move_back(&root, &vars, ESP).unwrap();
+                assert_eq!(all(&root), [(root.join(FALLBACK), loader())]);
+            } else {
+                pick(&root, &vars, false).unwrap();
+                assert_eq!(all(&root), clean);
+            }
+        }
+        // and a write that fails leaves nothing
+        let (root, _) = beta1("fails");
+        fs::create_dir_all(root.join(SETTINGS)).unwrap();
+        assert!(super::put(&root, SETTINGS, b"x").is_err());
+        assert_eq!(fs::read_dir(root.join("anathema")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_settings_name_the_partitions_to_look_for() {
+        let mut id = [9; 16];
+        id[0] = 0xab;
+        let ids = |n: usize, sizes: &[u64]| KnownBy { seen: vec![id; n], sizes: sizes.to_vec() };
+        assert_eq!(unread_settings("A drive", false, false, &ids(0, &[500107862016])), "unread=A drive\nwhy=read\ndefault=ask\nsize=500107862016\n");
+        assert!(!unread_settings("A drive", false, false, &ids(40, &[1])).contains("s="));
+        assert_eq!(unread_settings("A drive", false, false, &ids(1, &[])), "unread=A drive\nwhy=read\ndefault=ask\nseen=ab090909090909090909090909090909\n");
+        // more than the menu reads: none, never a part of them
+        assert!(unread_settings("A drive", false, false, &ids(40, &[])).contains("seen="));
+        assert!(!unread_settings("A drive", false, false, &ids(41, &[])).contains("seen="));
+        assert!(unread_settings(&"x".repeat(80), true, true, &ids(40, &[])).len() < 2048);
     }
 }

@@ -70,7 +70,7 @@ pub const KPUTC_SITE_PA: u64 = 0xab_fabb;
 pub const KPUTC_SITE_BYTES: [u8; 7] = [0x48, 0x8b, 0x15, 0xce, 0xce, 0x59, 0x00];
 pub const PE_KPUTC_PA: u64 = 0x105_c990;
 // zero padding at the end of __TEXT on 27.3 (0xc4d200..0xc4d700); the loader's other users of that page start
-// at 0xc4d700
+// at 0xc4d700. tools/m27/panic_cpus fills what is behind this cave in its diagnostic kernels
 pub const KPUTC_CAVE_PA: u64 = 0xc4_d200;
 
 // applied only when \\anathema\\xpatch-amd exists or on AuthenticAMD CPUs: the kernel's cpu
@@ -241,11 +241,49 @@ pub struct AmdTopology {
     pub threads: u32,
     /// logical processors sharing one last level cache
     pub llc_threads: u32,
+    /// what the kernel divides by its own cores per package to get the threads of a core. `threads`, except where the
+    /// processor lists no caches: see `no_cache_leaf`
+    pub id_threads: u32,
 }
 
 impl AmdTopology {
     /// one core, one thread: every logical processor looks like its own package (\\anathema\\xamdflat)
-    pub const FLAT: AmdTopology = AmdTopology { cores: 1, threads: 1, llc_threads: 1 };
+    pub const FLAT: AmdTopology = AmdTopology { cores: 1, threads: 1, llc_threads: 1, id_threads: 1 };
+
+    /// A processor with nothing in leaf 0x8000001d: AMD's before that leaf, and a virtual machine that shows an intel
+    /// model with AMD's name on an AMD host (qemu's Haswell ends at 0x80000008). The kernel finds no cache there, never
+    /// gets to the place our cores per package are written to and takes 1. With `threads` over that 1 every thread would
+    /// be in one core, more than share the cache, and cpu_thread_alloc panics: "Zero divisor: topoParms.maxSharingLLC /
+    /// topoParms.nPThreadsPerCore". All ones is what fits: each logical processor has a cache of its own, as in `FLAT`,
+    /// but the package keeps its real counts.
+    fn no_cache_leaf(self) -> AmdTopology {
+        AmdTopology { llc_threads: 1, id_threads: 1, ..self }
+    }
+}
+
+/// The counts from the processor's own leaves. `cpuid(leaf, subleaf)` gives eax, ebx, ecx, edx.
+pub fn amd_topology_from_cpuid(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> AmdTopology {
+    let max = cpuid(0x8000_0000, 0)[0];
+    let threads = if max >= 0x8000_0008 { (cpuid(0x8000_0008, 0)[2] & 0xff) + 1 } else { 1 };
+    let per_core = if max >= 0x8000_001e { (cpuid(0x8000_001e, 0)[1] >> 8 & 0xff) + 1 } else { 1 };
+    // leaf 0x8000001d lists the caches like intel's leaf 4: take the one of the highest level
+    let (mut level, mut llc) = (0, None);
+    if max >= 0x8000_001d {
+        for i in 0..8 {
+            let eax = cpuid(0x8000_001d, i)[0];
+            if eax & 0x1f == 0 {
+                break;
+            }
+            if eax >> 5 & 7 >= level {
+                level = eax >> 5 & 7;
+                llc = Some((eax >> 14 & 0xfff) + 1);
+            }
+        }
+    }
+    match llc {
+        Some(llc) => amd_topology(threads, per_core, llc),
+        None => amd_topology(threads, per_core, 1).no_cache_leaf(),
+    }
 }
 
 /// Makes the counts consistent, so that none of the kernel's divisions can give zero.
@@ -256,7 +294,7 @@ pub fn amd_topology(threads: u32, per_core: u32, llc: u32) -> AmdTopology {
     let per_core = if threads % per_core.max(1) == 0 { per_core.max(1) } else { 1 };
     let llc = llc.clamp(1, threads);
     let llc_threads = if threads % llc == 0 && llc % per_core == 0 { llc } else { threads };
-    AmdTopology { cores: threads / per_core, threads, llc_threads }
+    AmdTopology { cores: threads / per_core, threads, llc_threads, id_threads: threads }
 }
 
 /// A patch whose replacement is made at boot.
@@ -306,7 +344,7 @@ pub fn amd_topology_patches(t: &AmdTopology) -> Vec<DynPatch> {
         DynPatch {
             va: 0xffff_ff80_003e_a5c2,
             expect: &[0x41, 0x8b, 0x86, 0xcc, 0x00, 0x00, 0x00],
-            replace: mov_imm(0xb8, t.threads, &[0x66, 0x90]),
+            replace: mov_imm(0xb8, t.id_threads, &[0x66, 0x90]),
             why: "cpu_thread_alloc: logical processors per package (cpuid's figure can be an id range)",
         },
         // apic ids have gaps on parts with several core complexes, which the check takes for extra processors
@@ -449,6 +487,32 @@ pub const WORK_INTERVAL_PATCHES: &[Patch] = &[Patch {
     replace: &[0x31, 0xc0, 0x90, 0x90, 0x90],
     why: "work_interval_ctl: allow creating work intervals without the PRIV_WORK_INTERVAL grant (no amfi to grant it)",
 }];
+
+/// Keeps kHasF16C in the comm page, for comparisons.
+pub const KEEP_F16C_ARG: &str = "anxf16c=1";
+
+// applied unless anxf16c=1: commpage_init_cpu_capabilities (inlined before commpage_populate, no symbol of its own)
+// does `setif(bits, kHasF16C, cpuid_features() & CPUID_FEATURE_F16C)`, here as mov r15,rax / shr r15,35 /
+// and r15d,1<<26. The and gets a mask of 0, so the bit stays clear and every other one is as before.
+// macOS 27's x86_64 frameworks run on Macs only under Rosetta, which reports no F16C, so Apple's code for it is never
+// used there: the BNNS graph compiler then makes float16 matrix products that are all zeros, without an error (Live
+// Text reads nothing). It decides by this one bit. hw.optional.f16c is read from the same word and turns 0 too; cpuid
+// and machdep.cpu.features still name F16C for programs that use it themselves.
+pub const F16C_PATCHES: &[Patch] = &[Patch {
+    va: 0xffff_ff80_0040_41a8,
+    expect: &[0x49, 0x89, 0xc7, 0x49, 0xc1, 0xef, 0x23, 0x41, 0x81, 0xe7, 0x00, 0x00, 0x00, 0x04],
+    replace: &[0x49, 0x89, 0xc7, 0x49, 0xc1, 0xef, 0x23, 0x41, 0x81, 0xe7, 0x00, 0x00, 0x00, 0x00],
+    why: "comm page: no F16C, as on macs (BNNS graphs compute float16 matrix products as zeros with it; anxf16c=1 keeps it)",
+}];
+
+/// The F16C patch, or nothing when the boot arguments ask to keep the bit.
+pub fn f16c_patches(args: &str) -> &'static [Patch] {
+    if args.split_whitespace().any(|a| a == KEEP_F16C_ARG) {
+        &[]
+    } else {
+        F16C_PATCHES
+    }
+}
 
 // always applied: without a serial port PE_init_kprintf sends kprintf to the screen, which takes a lock. "TSC sync for
 // cpu" is printed while the other processors are held in a rendezvous: if one of them has that lock, the lock times out
@@ -861,7 +925,7 @@ pub fn cpuid_family_model(leaf1_eax: u32) -> (u32, u32) {
     (family, model)
 }
 
-/// True when the kernel would refuse this Intel cpu, so the loader has to spoof it to Haswell.
+/// True when the kernel would refuse this Intel cpu, so the loader has to spoof it (spoof_model).
 pub fn intel_needs_cpuid_spoof(leaf1_eax: u32) -> bool {
     let (family, model) = cpuid_family_model(leaf1_eax);
     family != 6 || !KERNEL_INTEL_MODELS.contains(&(model as u8))
@@ -936,7 +1000,56 @@ const TSC_LEAF15_SITE: &[u8] = &[
     0xf7, 0xf6, 0xeb, 0x05, 0x31, 0xd2, 0x41, 0xf7, 0xf6,
 ];
 
-/// Writes the CPUID Haswell spoof cave and patches the check site to jump through it.
+/// Intel's low-power family 6 processors with SSE4.2: Silvermont, Airmont, Goldmont, Tremont and Gracemont alone.
+/// They lack model-specific registers the kernel reads on every Intel Core (0x194 in tsc_init for one), and reading a
+/// register that is not there stops the kernel before it can print anything.
+pub fn intel_low_power(leaf1_eax: u32) -> bool {
+    let (family, model) = cpuid_family_model(leaf1_eax);
+    family == 6 && [0x37, 0x4a, 0x4d, 0x4c, 0x5a, 0x5c, 0x5f, 0x7a, 0x86, 0x96, 0x9c, 0x8a, 0xbe].contains(&model)
+}
+
+/// Silvermont and Airmont have two programmable performance counters, the kernel writes four. Raising the version
+/// cpc_early_init asks for leaves the counters unused, as on AMD processors.
+pub const LOW_POWER_PATCHES: &[Patch] = &[
+    Patch {
+        va: 0xffff_ff80_0041_4384,
+        expect: &[0x80, 0xb8, 0x38, 0x01, 0x00, 0x00, 0x02],
+        replace: &[0x80, 0xb8, 0x38, 0x01, 0x00, 0x00, 0xff],
+        why: "cpc_early_init: leave the performance counters unused (low-power intel)",
+    },
+    Patch {
+        va: 0xffff_ff80_0041_43c8,
+        expect: &[0x80, 0xb8, 0x38, 0x01, 0x00, 0x00, 0x02],
+        replace: &[0x80, 0xb8, 0x38, 0x01, 0x00, 0x00, 0xff],
+        why: "cpc_early_init: leave the performance counters unused (low-power intel), second check",
+    },
+];
+
+/// The two reads of MSR 0x35 (core and thread count) in cpuid_set_info, replaced by counts from cpuid.
+pub fn core_count_patches(cores: u32, threads: u32) -> Vec<DynPatch> {
+    let t = AmdTopology { cores, threads, llc_threads: 1, id_threads: threads };
+    amd_topology_patches(&t).into_iter().filter(|p| p.why.contains("msr 0x35")).collect()
+}
+
+/// Model and stepping of the Intel processor the kernel is told, for one it does not know. Programs choose their code by
+/// the family that comes of it (hw.cpufamily), some without asking for AVX2: told Haswell, the shell dies of an illegal
+/// instruction on a processor without it (AMD before Excavator and Zen). Those are told Sandy Bridge, which has AVX only.
+/// Low-power Intel processors before Gracemont have no AVX at all, and libsystem_platform's memcpy and memset for both
+/// of these use it: they are told Westmere.
+pub const HASWELL: (u8, u8) = (0x3c, 3);
+pub const SANDY_BRIDGE: (u8, u8) = (0x2a, 7);
+pub const WESTMERE: (u8, u8) = (0x2c, 2);
+
+/// `leaf1_ecx` bit 28: AVX, `leaf7_ebx` bit 5: AVX2.
+pub fn spoof_model(leaf1_ecx: u32, leaf7_ebx: u32) -> (u8, u8) {
+    match (leaf1_ecx >> 28 & 1, leaf7_ebx >> 5 & 1) {
+        (0, _) => WESTMERE,
+        (_, 0) => SANDY_BRIDGE,
+        _ => HASWELL,
+    }
+}
+
+/// Writes the CPUID spoof cave (family 6 and `spoof_model`) and patches the check site to jump through it.
 pub fn build_amd_cpuid_spoof_cave(
     site: &mut [u8],
     cave: &mut [u8],
@@ -946,6 +1059,7 @@ pub fn build_amd_cpuid_spoof_cave(
     family_pa: u64,
     model_pa: u64,
     stepping_pa: u64,
+    (model, stepping): (u8, u8),
 ) -> bool {
     if site.len() < 7 || cave.len() < 26 || site[0] != 0x80 || site[1] != 0x3d || site[6] != 0x06 {
         return false;
@@ -962,11 +1076,11 @@ pub fn build_amd_cpuid_spoof_cave(
     code[7] = 0xc6;
     code[8] = 0x05;
     code[9..13].copy_from_slice(&r2.to_le_bytes());
-    code[13] = 0x3c;
+    code[13] = model;
     code[14] = 0xc6;
     code[15] = 0x05;
     code[16..20].copy_from_slice(&r3.to_le_bytes());
-    code[20] = 0x03;
+    code[20] = stepping;
     code[21] = 0xe9;
     code[22..26].copy_from_slice(&r4.to_le_bytes());
     cave[..26].copy_from_slice(&code);

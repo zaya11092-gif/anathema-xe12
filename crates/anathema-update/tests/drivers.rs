@@ -273,6 +273,32 @@ fn requests_from_the_queue() {
     }
 }
 
+/// "Try again" for a graphics card that is switched off: the driver's note goes, nothing beside it, and a missing one is fine.
+#[test]
+fn retry_graphics_removes_only_the_drivers_note() {
+    let r = Rig::new();
+    let requests = r.env.root().join("Library/Anathema/Updates/requests");
+    let db = r.env.root().join("private/var/db");
+    fs::create_dir_all(&requests).unwrap();
+    fs::create_dir_all(&db).unwrap();
+    fs::write(db.join("nvclean.accel"), "nvclean-accel 1\nstate off\n").unwrap();
+    fs::write(db.join("nvclean.state"), "kept").unwrap();
+    fs::write(db.join("anathema-hsw.accel"), "anathema-hsw-accel 1\nstate off\n").unwrap();
+    for _ in 0..2 {
+        fs::write(requests.join("1.json"), br#"{"action":"retry-graphics","staged":"/etc/passwd"}"#).unwrap();
+        assert_eq!(r.updater().process_queue(), [Outcome::Done]);
+        assert_eq!(r.env.status()["action"], "retry-graphics");
+        assert_eq!(r.env.status()["state"], "done");
+        assert!(!db.join("nvclean.accel").exists() && !db.join("anathema-hsw.accel").exists());
+    }
+    assert_eq!(fs::read(db.join("nvclean.state")).unwrap(), b"kept");
+    // something else in its place is not taken away
+    fs::create_dir(db.join("nvclean.accel")).unwrap();
+    fs::write(requests.join("1.json"), br#"{"action":"retry-graphics"}"#).unwrap();
+    assert_eq!(r.updater().process_queue(), [Outcome::Failed]);
+    assert_eq!(r.env.status()["state"], "failed");
+}
+
 // ------------------------------------------------------------- switched off
 
 /// Both gated requests, with what each said.
@@ -633,4 +659,43 @@ fn a_file_name_cannot_forge_log_lines() {
     let log = fs::read_to_string(r.env.root().join("Library/Logs/Anathema/updater.log")).unwrap();
     assert!(log.contains("FORGED"), "{log}");
     assert!(!log.lines().any(|l| l.starts_with("FORGED")), "{log}");
+}
+
+/// Cut at any write while drivers or a request are staged, the next start of the helper has no space lost and no folder
+/// that shows old bytes. Both folders are made on the way, and grow.
+#[test]
+fn no_cut_in_staging_loses_space() {
+    let names: Vec<String> = (0..6).map(|i| format!("a-driver-with-a-longer-name-{i}.kext.tar")).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &[7u8; 900][..])).collect();
+    for wanted in [false, true] {
+        let mut r = Rig { env: Env::new(), esp: Opener::new(standard_fat(fatfs::FatType::Fat16)) };
+        turn_on(&r.env);
+        let space = r.env.root().join("Library/Anathema/boot-space");
+        r.esp.watch = vec![space.clone()];
+        let before = r.esp.mem.deep_clone();
+        let out = if wanted {
+            let dir = staged_build(&r, "0.2.0", Some("26C62"));
+            r.updater().want_build(dir.to_str().unwrap())
+        } else {
+            r.stage_all("1.2.0", &files)
+        };
+        assert_eq!(out, Outcome::Done, "{}", r.message());
+        assert!(!space.exists(), "the record of a job that is done");
+        let lost = |m: &Mem| anathema_fat::Fat::open(Opener::new(m.clone()).open().unwrap()).unwrap().lost();
+        assert_eq!(lost(&r.esp.mem), Ok(0));
+        let mut worst = 0;
+        let seen = cuts_of(&before, &r.esp, &mut |at, m, files| {
+            worst = worst.max(lost(m).unwrap_or(0));
+            let e = Env::new();
+            if let Some(s) = &files[0] {
+                fs::write(e.root().join("Library/Anathema/boot-space"), s).unwrap();
+            }
+            let op = Opener::new(m.clone());
+            let mut u = Updater::new(e.root(), key().verifying_key(), &op);
+            u.session = "boot-2".into();
+            u.confirm();
+            assert_eq!(lost(m), Ok(0), "wanted {wanted}, {at}");
+        });
+        assert!(seen > 50 && worst > 500, "{seen} {worst}");
+    }
 }

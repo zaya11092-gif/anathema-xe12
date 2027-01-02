@@ -13,8 +13,25 @@ One failed boot is usually enough.
 
 A hang without a panic does not restart the PC, and switching it off clears the RAM used for this report.
 For hangs after userspace starts, a diagnostic build can also [save snapshots on the boot USB](#persistent-single-stick-logs).
-Take a photo of the screen instead (with `-v`, and without `serial=` on a PC that has no COM1 port, or the screen
-stops at `kdp_core zlib memory`).
+Take a photo of the screen instead (with `-v`, and without `anxserial=1`, or the screen stops at `kdp_core zlib memory`).
+
+## The kernel's log on a serial port
+
+On a real PC the loader leaves `serial=` out of the command line, even though `\anathema\xargs.txt` has `serial=3`: a COM1
+port sends 11,520 characters a second and whoever writes a log line waits for it, which was visible as stutter on the
+desktop. Boot text then stays on the screen. In a virtual machine `serial=` stays.
+
+One switch in `\anathema\xargs.txt` decides:
+
+| Argument | Effect |
+|---|---|
+| none | real PC: no serial log. Virtual machine: as `serial=` says |
+| `anxserial=1` | the serial log on COM1, at 115200 baud. Without a COM1 port nothing changes |
+| `anxserial=0` | no serial log, in a virtual machine too |
+
+Without the serial log the loader also takes bit 3 (`0x8`) out of `debug=0x...`: with it the kernel's `kprintf` lines would
+still go to the port, with interrupts off. `report.txt` doesn't need the port. Panics, `log show` and `dmesg` don't either.
+For PCs without a COM port see [the USB console](usb-console.md).
 
 ## Persistent single-stick logs
 
@@ -158,6 +175,13 @@ Network hardware addresses and UUIDs are replaced, and lines that name serial nu
 can go into a public issue. Read it once before posting anyway. `\anathema\kernel-prev.log` holds the same logs
 unfiltered and is meant for local use only.
 
+## After a kernel panic, without report mode
+
+The kernel restarts the PC within a second. The screen shows no text. The next start of the loader finds the panic text in RAM, saves
+it without identifiers as `\anathema\panic.txt`, says so on the screen for 5 seconds and goes on. Only the next panic replaces the
+file. In macOS it is in the zip of **Save Logs** (Anathema, Help) as `kernel-panic.txt`. macOS itself makes no report and
+shows no window. A PC whose firmware clears its memory at a restart leaves nothing.
+
 ## How it works
 
 The loader moves the kernel's log buffers (`msgbuf`, the panic buffer) and a copy of its `kprintf` output into a
@@ -175,6 +199,23 @@ same only on a test boot (below). The check sits in front of the `_lapic_interru
 interrupts to still arrive; boot.log says whether it was armed.
 
 ## Trying a new kext collection or boot args once
+
+Before trying a collection, check the installed release. The current `collection --installed-xkc` command
+needs the list of system programs from that installation's own `xkc.bin`. If it reports a missing list,
+check that you copied the stable file from the correct boot partition. A missing list alone cannot identify
+the release. Never substitute another installation's list.
+
+For 0.1.2 the list is absent by design. Use a kit for that release. Kit maintainers can verify their inputs
+offline by rebuilding the unchanged collection with the `installer-v0.1.2` tag's collection builder, matching
+KDK and original driver bundles. Compare both outputs with saved copies before adding any driver.
+
+```sh
+cmp saved/xkernel rebuilt/xkernel && cmp saved/xkc.bin rebuilt/xkc.bin
+```
+
+Stop on either mismatch. A match verifies the baseline only. The modified collection still needs its own
+driver inventory, linker diagnostics and boot test.
+
 
 Put the candidate next to the stable files as `\anathema\xkc-try.bin` and/or `\anathema\xargs-try.txt`. The next
 start renames each to `xkc-tried.bin` / `xargs-tried.txt` before the kernel runs and boots with it, so whatever
@@ -226,3 +267,30 @@ Whitespace-separated tokens, kernel VAs in hex:
 - `A<va>` checkpoint right after the `call rel32` at that VA returns (listed as "after the call at ..." in the report)
 - `B<va>=<hex>` write those bytes (up to 16) over kernel code at that VA, after every other patch, to try a fix
   without rebuilding the loader
+
+## A start that never got to a desktop
+
+`anathema/panic-loop.txt` on the EFI partition is one sector with a check sum. The loader and the driver service (`anathema-driver`) share it.
+
+- `watch=1`: the service of this macOS closes its starts. Without it (0.1.3's service, the installer's drive) the loader never marks a start.
+- `open=1`: the loader started macOS and nobody has closed that start. The service closes it, with one write, once somebody has been at the desktop for 10 seconds, the login window has been up for five minutes, the PC goes to sleep with the lid closed or after a minute without input, or macOS shuts down in order.
+- `safe`: what the next start does.
+
+| `safe` | the last start was closed | it was left open | it panicked |
+|---|---|---|---|
+| `no`: all drivers | `no` | `once` | the rule for panics counts it |
+| `once`: without the added drivers | `trial` | `spent` | `spent` |
+| `trial`: all of them again | `no` | `stay` | `stay` |
+| `stay`: without them until the user turns them on | `stay` | `stay` | `stay` |
+| `spent`: they were not the cause, all drivers | `no` | `spent` | the rule for panics counts it |
+
+Two more lines are about panics, whatever `safe` says:
+
+- `bad`: the drivers named by the panic of the last start, if nobody had closed that start.
+- `off`: drivers that stay out until the user turns them on. A driver gets there when it is named by the panics of two starts in a row that nobody had closed, or when macOS panicked with it, a start without it was good, and the next one with it panicked again. `sd`, `usb1` and `usb2` never get there.
+
+A start without a new panic, an update and `use-all` empty `bad`; only `use-all` and Turn On (and Try Again for a new driver) empty `off`. A panic in a start that was closed doesn't count for `off`: the rule for panics leaves the driver out of one start after three in a row, as it does with a macOS that closes no starts. If the record can't be written, nothing new is counted or left out, and what is in `off` stays out.
+
+When every graphics driver is left out, that start also gets `anametal=0`, and `anametal=`, `anaiop=` and `anvgpu3d=` from the user's boot arguments are ignored for it. The file with the arguments stays as it is.
+
+A start that panicked is judged by the rule for panics only, so no start counts twice. A start that tries an update or a driver for the first time is not marked: those have their own way back. A record that is torn or can't be read means a usual start. The loader's lines begin with `safe start:` or `panic loop:`; `anathema-driver list` says what is left out, `anathema-driver use-all` turns everything on from the next restart.

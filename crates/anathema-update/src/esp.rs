@@ -93,6 +93,8 @@ fn read_xargs(dev: Box<dyn Dev>) -> Option<String> {
 pub fn discover(src: &dyn DiskSource, boot_uuid: &str) -> Result<(String, u64), String> {
     let want = boot_uuid.trim().trim_matches('"').to_ascii_lowercase();
     let mut found: Vec<(String, u64)> = Vec::new();
+    // a partition macOS has mounted can't be opened: then "not found" would send people looking for the wrong fault
+    let mut busy = None;
     for disk in src.whole_disks() {
         let Ok(mut d) = src.open(&disk, false, None) else { continue };
         let Ok(parts) = gpt_esps(&mut *d) else { continue };
@@ -106,7 +108,15 @@ pub fn discover(src: &dyn DiskSource, boot_uuid: &str) -> Result<(String, u64), 
         }
         for (path, len) in cands {
             // read-only: these are the EFI partitions of every drive, other systems' included
-            let Ok(dev) = src.open(&path, false, len) else { continue };
+            let dev = match src.open(&path, false, len) {
+                Ok(d) => d,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::ResourceBusy {
+                        busy = Some(e);
+                    }
+                    continue;
+                }
+            };
             if let Some(x) = read_xargs(dev) {
                 if boot_uuid_of(&x).as_deref() == Some(want.as_str()) {
                     found.push((path, len.unwrap_or(0)));
@@ -116,10 +126,23 @@ pub fn discover(src: &dyn DiskSource, boot_uuid: &str) -> Result<(String, u64), 
     }
     match found.len() {
         1 => Ok(found.remove(0)),
-        0 => Err("Could not find the boot partition of this Anathema install.".into()),
+        0 => Err(match busy {
+            Some(e) => not_opened(&e),
+            None => "Could not find the boot partition of this Anathema install.".into(),
+        }),
         _ => Err("More than one boot partition claims to belong to this install.".into()),
     }
 }
+
+/// macOS lets nobody write to a partition that is mounted, and whoever mounted it may be using it: they take it away.
+fn not_opened(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::ResourceBusy {
+        return MOUNTED.into();
+    }
+    format!("Could not open the boot partition: {e}")
+}
+
+pub const MOUNTED: &str = "Anathema's boot partition is open. Eject the drive called EFI in Finder and try again.";
 
 /// Opener that discovers once and then reuses the partition it found.
 pub struct Discovering<S: DiskSource> {
@@ -147,7 +170,7 @@ impl<S: DiskSource> EspOpener for Discovering<S> {
             *slot = Some(discover(&self.source, &self.boot_uuid)?);
         }
         let (path, len) = slot.clone().unwrap();
-        self.source.open(&path, true, (len > 0).then_some(len)).map_err(|e| format!("Could not open the boot partition: {e}"))
+        self.source.open(&path, true, (len > 0).then_some(len)).map_err(|e| not_opened(&e))
     }
 }
 
@@ -166,6 +189,32 @@ mod tests {
         e[32..40].copy_from_slice(&first.to_le_bytes());
         e[40..48].copy_from_slice(&last.to_le_bytes());
         std::io::Cursor::new(d)
+    }
+
+    /// One disk with one EFI partition that is mounted.
+    struct Mounted;
+    impl DiskSource for Mounted {
+        fn whole_disks(&self) -> Vec<String> {
+            vec!["disk1".into()]
+        }
+        fn partition_path(&self, disk: &str, number: usize) -> String {
+            format!("{disk}s{number}")
+        }
+        fn open(&self, path: &str, _: bool, _: Option<u64>) -> std::io::Result<Box<dyn Dev>> {
+            if path == "disk1" {
+                return Ok(Box::new(disk(2, 40, 2087)));
+            }
+            Err(std::io::Error::from_raw_os_error(16))
+        }
+    }
+
+    #[test]
+    fn a_mounted_boot_partition_is_not_said_to_be_missing() {
+        let e = discover(&Mounted, "x").unwrap_err();
+        assert_eq!(e, MOUNTED);
+        // mounted after it was found
+        let late = Discovering { source: Mounted, boot_uuid: "x".into(), found: Some(("disk1s1".into(), 0)).into() };
+        assert_eq!(late.open().err().unwrap(), MOUNTED);
     }
 
     #[test]

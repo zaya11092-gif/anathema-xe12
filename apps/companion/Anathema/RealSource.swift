@@ -10,25 +10,36 @@ final class RealSource: PCSource {
     var abilities: Abilities {
         var all: Abilities = [.checkForUpdates, .send]
         if installing.ready() { all.insert(.update) }
-        if driversOffered { all.formUnion(drivers.isThere ? [.driversPage, .addDrivers] : .driversPage) }
+        if driversOffered { all.formUnion(drivers.isThere ? [.driversPage, .addDrivers, .tryListed] : .driversPage) }
         return all
     }
 
-    /// The Drivers page and everything that adds, tries or removes one. Off: the driver service still has faults that
-    /// can cost a person their drivers, so the app doesn't offer it. An update of the app turns it on.
-    var driversOffered = false
+    /// The Drivers page and everything that adds, tries or removes one.
+    var driversOffered = true
 
     let installing: Installing
 
     let drivers: DriverService
-    /// The list of drivers, asked for when the page is opened and at most once an hour.
-    var getList: @Sendable () async throws -> Data = { try await ListDownload.get() }
-    var list: DriverList?
+    /// The signed release of drivers, asked for with "Check Now", and when the page is opened at most once an hour.
+    var getDrivers: @Sendable () async -> DriverRelease?
+    var downloadDriver: @Sendable (ListedDriver, DriverRelease, URL) async throws -> [DriverService.File]
+    var hardware: @Sendable () -> PCHardware = { PCHardware.read() }
+    var release: DriverRelease?
+    var offers: [DriverOffer]?
     var listAsked: Date?
     var listFailed = false
+    /// The driver service didn't answer when it was last tried.
+    var serviceSilent = false
+    var serviceGrace: Duration = .seconds(30)
     /// The driver service's own request that is under way.
     var call: DriverCall?
     var askedAboutDrivers = false
+    /// The drivers this start does without were not said yet when the app opened.
+    var leftOutIsNew = false
+    /// The tests put their own in place of these.
+    var cardProgram: () -> CardProgram = { CardProgram() }
+    var online: () -> Bool = { CardProgram.online }
+    var mayAdd: () -> Bool = { RealSource.isAdministrator }
 
     let defaults: UserDefaults
     private let ask: @Sendable (_ app: String, _ system: String?) async -> UpdateAnswer
@@ -37,6 +48,11 @@ final class RealSource: PCSource {
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
     var pasteboard = NSPasteboard.general
     private var looked = false
+    /// Asks the helper how far a whole update is.
+    var resuming = false
+    /// The record is given once, so it is kept while the app is open.
+    private lazy var graphics = GraphicsRecord.toShow(of: graphicsRecords, defaults: defaults)
+    var graphicsRecords = GraphicsRecord.files
     /// What the last look found, so that reading the PC again doesn't forget it.
     private var answer: UpdateAnswer?
     private var again: Task<Void, Never>?
@@ -51,24 +67,37 @@ final class RealSource: PCSource {
         if defaults.object(forKey: "checkForUpdates") == nil, let old = defaults.object(forKey: "checkForUpdatesAutomatically") as? Bool {
             defaults.set(old, forKey: "checkForUpdates")
         }
+        let releases = PCDrivers(defaults: defaults)
+        getDrivers = { await releases.newest() }
+        downloadDriver = { try await releases.download($0, of: $1, into: $2) }
         let updates = PCUpdates(defaults: defaults)
         self.ask = ask ?? { await updates.check(app: $0, system: $1) }
     }
 
-    var lastChecked: Date? { defaults.object(forKey: "lastUpdateCheck") as? Date }
+    var notes: UpdateNotes { UpdateNotes(defaults) }
+    var lastChecked: Date? { notes.lastChecked }
     /// "Automatic Updates". On until somebody turns it off.
-    var automatic: Bool { defaults.object(forKey: "checkForUpdates") as? Bool ?? true }
+    var automatic: Bool { notes.automatic }
 
     /// Looks once when the app opens, then once a day while it stays open. Turned off, nothing is asked by itself.
     func loaded(_ model: PCModel) {
         readDrivers(model)
+        lookForCardFiles(model)
         openDriversIfAsked(model)
         system = model.facts.system
         showWhatHappened(model)
         // only now is the app known to work, which is what the helper waits to hear after an update
         if let app = model.components.first(where: { $0.name == "Anathema App" }) { installing.confirm(app.installed) }
-        if let answer { Self.apply(answer, to: &model.facts) }
-        if automatic, !looked { Task { await look(model, byItself: true) } }
+        model.facts.graphics = graphics
+        if let answer { show(answer, on: model) }
+        let goesOn = notes.goesOn(at: .now)
+        if automatic || goesOn, !looked {
+            Task {
+                await look(model, byItself: true)
+                if goesOn { goOn(model) }
+            }
+        }
+        if !automatic { lookDaily() }
         guard again == nil else { return }
         again = Task { [weak self, weak model] in
             while !Task.isCancelled {
@@ -83,15 +112,25 @@ final class RealSource: PCSource {
         guard !model.facts.checking else { return }
         looked = true
         model.facts.checking = true
-        let answer = await ask(appVersion, system)
+        let answer = await ask(Self.appVersion, system)
         self.answer = answer
-        Self.apply(answer, to: &model.facts)
-        if !answer.failed {
-            model.lastCheck = .now
-            defaults.set(Date.now, forKey: "lastUpdateCheck")
-        }
+        show(answer, on: model)
+        // the daily look counts this one
+        notes.looked(at: .now, failed: answer.failed)
+        if !answer.failed { model.lastCheck = .now }
         if byItself { tell(model) }
+        if driversOffered, drivers.isThere { await askForDrivers(model) }
+        lookDaily()
+        await resumeWhole(model)
     }
+
+    private func show(_ answer: UpdateAnswer, on model: PCModel) {
+        Self.apply(answer, to: &model.facts)
+        model.facts.roomToFree = answer.system.flatMap(installing.roomToFree)
+    }
+
+    /// Only a look that may say something is worth starting while the app is closed.
+    private func lookDaily() { installing.lookDaily(notes.automatic && notes.tells) }
 
     /// What was found goes onto the rows it belongs to. Everything else shows only what is installed.
     static func apply(_ answer: UpdateAnswer, to facts: inout PCFacts) {
@@ -99,6 +138,7 @@ final class RealSource: PCSource {
         facts.checkFailed = answer.failed
         facts.checkedNow = true
         facts.systemChecked = answer.systemChecked
+        facts.newerOut = answer.newerOut
         facts.components.removeAll { $0.name == "Anathema" }
         for i in facts.components.indices {
             let name = facts.components[i].name
@@ -121,14 +161,14 @@ final class RealSource: PCSource {
         }
         facts.downloadBytes = (answer.app?.bytes ?? 0) + (answer.system?.bytes ?? 0)
         facts.downloadPage = (answer.app ?? answer.system)?.page
+        facts.whole = answer.system?.whole
+        facts.wholeVersion = answer.system.flatMap { $0.whole == nil ? nil : $0.version }
     }
 
-    /// "Tell me when one is ready": once for each version, and only about a look nobody asked for.
+    /// "Tell me when one is ready": once for each version, and only about a look nobody asked for. What macOS doesn't show counts as not
+    /// told, and the daily look says it with a message of its own.
     private func tell(_ model: PCModel) {
-        guard defaults.object(forKey: "tellAboutUpdates") as? Bool ?? true, !model.updates.isEmpty else { return }
-        let found = model.updates.map { "\($0.name) \($0.newest)" }.sorted().joined(separator: ", ")
-        guard defaults.string(forKey: "toldAboutUpdate") != found else { return }
-        defaults.set(found, forKey: "toldAboutUpdate")
+        guard notes.tells, !model.updates.isEmpty, let names = answer?.names.filter({ !notes.told($0) }), !names.isEmpty else { return }
         let title = model.updates.count == 1 ? "1 update is ready" : "\(model.updates.count) updates are ready"
         Task {
             let center = UNUserNotificationCenter.current()
@@ -136,16 +176,16 @@ final class RealSource: PCSource {
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = "Open Anathema to see what's new."
-            try? await center.add(UNNotificationRequest(identifier: "update", content: content, trigger: nil))
+            if (try? await center.add(UNNotificationRequest(identifier: "update", content: content, trigger: nil))) != nil { notes.tell(names) }
         }
     }
 
     var first: (facts: PCFacts, situation: PCModel.Situation) { (PCFacts(), .loading) }
 
-    private var appVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "" }
+    static var appVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "" }
 
     func read() async -> PCFacts {
-        let version = appVersion
+        let version = Self.appVersion
         let reading = await Task.detached(priority: .userInitiated) { PCEngine.read(appVersion: version) }.value
         var facts = Self.facts(from: reading, appVersion: version, battery: Self.hasBattery)
         facts.usbDrives = await usbDrives()
@@ -157,6 +197,7 @@ final class RealSource: PCSource {
             var f = PCFacts()
             f.checkedNow = false
             f.systemChecked = false
+            f.newerOut = nil
             f.kind = PCKind(chassis: r.chassis, battery: battery)
             f.name = r.name ?? PCFacts.unnamed
             f.drive = r.drive
@@ -164,6 +205,7 @@ final class RealSource: PCSource {
             f.noTemperature = "Anathema can't read this PC's temperature yet."
             f.otherSystems = r.otherSystems
             f.hardware = (r.processor.map { [Part.processor($0)] } ?? []) + r.parts.map(part)
+            f.chipsInUse = r.chipsInUse
             f.anathema = r.anathema
             f.macOS = r.macOS
             f.system = r.system
@@ -195,7 +237,7 @@ final class RealSource: PCSource {
             .graphics(model, works, problem: say(works == .partly
                 ? "You can use one screen. Animations are slow, and games won't run well."
                 : "This graphics card doesn't work yet."))
-        case .wifi: .wifi(model, works, problem: say("Built-in Wi-Fi doesn't work yet. Use a network cable."))
+        case .wifi: .wifi(model, works, problem: say("This Wi-Fi card doesn't work yet. Use a network cable."))
         case .cable: .cable(model, works, problem: say("This network chip doesn't work yet."))
         case .sound: .sound(model, works, problem: say("Sound doesn't work on this PC yet."))
         case .usb: .usb(works, problem: say("The USB ports on this PC don't work yet."))
@@ -252,10 +294,13 @@ final class RealSource: PCSource {
         case .checkAgain: Task { await look(model, byItself: false) }
         case .update(let chosen): install(chosen, on: model)
         case .undoUpdate: undoUpdate(on: model)
-        case .finishUpdate:
-            if !installing.restart() {
-                model.facts.updateProblem = InstallProblem("This PC didn't accept the restart. Choose Restart from the Apple menu.", details: "")
-            }
+        case .finishUpdate: restart(on: model)
+        case .stopMaking: stopMaking(on: model)
+        case .placeUpdate: placeUpdate(on: model)
+        case .retryGraphics: retryGraphics(on: model)
+        case .sawUpdates: notes.tell(answer?.names ?? [])
+        case .automaticChanged: lookDaily()
+        case .setUpCards, .stopCards, .restartForCards: performCards(action, on: model)
         // what changes drivers goes to the driver service, which asks for the password
         default: performDrivers(action, on: model)
         }

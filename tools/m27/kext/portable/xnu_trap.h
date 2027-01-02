@@ -12,9 +12,10 @@
 #define ml_recoverable_trap(code) __asm__ volatile ("ud1l %c0(%%eax), %%eax" : : "i"(code))
 #endif
 
-/* The SDK's sysctl.h, OSArray.h and friends sign fields with OS_PTRAUTH_SIGNED_PTR("name") / _AUTH_NULL, macros
- * Apple's clang provides (arm64e only). No LLVM header does, and x86_64 has no pointer authentication, so where
- * Apple's compiler would drop the attribute on this target, these expand to nothing the same way. */
+/* The SDK headers sign fields with OS_PTRAUTH_* / XNU_PTRAUTH_* macros that Apple's
+ * clang provides (arm64e only). No LLVM header does, and x86_64 has no pointer
+ * authentication, so on this target they expand to nothing, the same way Apple's
+ * compiler drops them for x86_64 builds. */
 #ifndef OS_PTRAUTH_SIGNED_PTR
 #define OS_PTRAUTH_SIGNED_PTR(name)
 #endif

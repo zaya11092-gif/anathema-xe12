@@ -17,6 +17,8 @@ const HELP: &str = "anathema-driver adds a driver (.kext, .zip or .dmg) to this 
   anathema-driver list           show the drivers you added
   anathema-driver check FILE     only look whether a driver fits
   anathema-driver cancel         take back a driver that waits for the restart
+  anathema-driver use-all        use the drivers again that a bad start left out
+  anathema-driver retry          give a driver of Anathema that was turned off one more start
   anathema-driver report [FILE]  text for a bug report
 
 FILE: type the command and a space, then drag the file from the Finder into this window.";
@@ -38,7 +40,8 @@ pub fn path_of(arg: &str) -> PathBuf {
 
 fn talk(socket: &Path, head: &Value, sent: Option<(&str, &Files)>, show: bool) -> Result<Value, String> {
     // right after a start launchd may not have come to the service yet
-    let there = Path::new("/Library/LaunchDaemons/net.summyt.anathema.driver.plist").exists();
+    // /Library: installations up to 0.1.3, until the update helper has moved the job
+    let there = ["/System/Library", "/Library"].iter().any(|d| Path::new(d).join("LaunchDaemons/net.summyt.anathema.driver.plist").exists());
     let mut tries = if there { 60 } else { 0 };
     let s = loop {
         match UnixStream::connect(socket) {
@@ -95,6 +98,12 @@ fn user() -> String {
         let p = libc::getpwuid(uid);
         if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr((*p).pw_name).to_string_lossy().into_owned() }
     }
+}
+
+/// Of the entries one name fits, the one the service takes: a driver can be in the list as kept and once more as a trial that failed.
+fn meant<'a>(what: &str, hits: Vec<&'a Value>) -> Option<&'a Value> {
+    let first: &[&str] = if what == "keep" { &["on-trial", "set-aside"] } else { &["on-trial", "kept"] };
+    first.iter().find_map(|s| hits.iter().find(|d| d["state"] == *s)).or(hits.first()).copied()
 }
 
 /// Whether it is worth asking for a password: the service decides for itself.
@@ -154,6 +163,9 @@ fn show_check(v: &Value) {
     }
     for r in v["replaces"].as_array().into_iter().flatten() {
         println!("Replaces: Anathema's own {} {}", r["name"].as_str().unwrap_or("?"), r["version"].as_str().unwrap_or(""));
+    }
+    for o in v["same_name"].as_array().into_iter().flatten() {
+        println!("{}", words::same_name(o));
     }
     if v["refused"].is_object() {
         println!("\nThis driver can't be added. {}", words::refused(&v["refused"]));
@@ -247,26 +259,51 @@ pub fn run(args: Vec<String>) -> i32 {
                     for r in v["replaces"].as_array().into_iter().flatten() {
                         println!("While you try it, it takes the place of Anathema's own {}.", r["name"].as_str().unwrap_or("?"));
                     }
+                    // no question whose answer can only be refused
+                    if !administrator() {
+                        println!("{}", words::fault(&json!({"code": "not-admin"})));
+                        return Ok(4);
+                    }
                     if !yes(&format!("\nTry {name}?")) {
                         println!("{}", words::fault(&json!({"code": "cancelled"})));
                         return Ok(3);
                     }
                 }
                 let v = locked(json!({"v": 1, "do": "try", "sha256": v["sha256"]}))?;
-                if as_json { println!("{v}") } else { println!("\n{}", words::after_try(&name)) }
+                if as_json {
+                    println!("{v}");
+                } else {
+                    if let Some(old) = v["replaced_waiting"].as_str() {
+                        println!("\n{}", words::replaced_waiting(old, &name));
+                    }
+                    println!("\n{}", words::after_try(&name));
+                }
                 Ok(0)
             }
             [what @ ("keep" | "remove"), n] => {
                 let st = end(talk(socket, &json!({"v": 1, "do": "state"}), None, false))?;
                 let hit = |d: &&Value| [&d["id"], &d["name"]].iter().any(|x| x.as_str().is_some_and(|x| x.eq_ignore_ascii_case(n.strip_suffix(".kext").unwrap_or(n)) || x.eq_ignore_ascii_case(n)));
-                let d = st["state"]["drivers"].as_array().into_iter().flatten().filter(hit).max_by_key(|d| d["state"] == "on-trial").cloned();
+                let hits: Vec<&Value> = st["state"]["drivers"].as_array().into_iter().flatten().filter(hit).collect();
+                // two drivers of one name: the service is asked with the name and says which ids there are
+                let two = *what == "remove" && !hits.iter().any(|d| d["id"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(n))) && hits.windows(2).any(|w| w[0]["id"] != w[1]["id"]);
+                let d = meant(what, hits).filter(|_| !two).cloned();
                 let head = json!({"v": 1, "do": what, "id": d.as_ref().map(|d| d["id"].clone()).unwrap_or((*n).into())});
                 let state = d.as_ref().and_then(|d| d["state"].as_str()).unwrap_or("");
                 // nothing to ask a password for: the service refuses it, or it only clears a line of the list
-                let free = if *what == "keep" { state != "on-trial" } else { !["on-trial", "kept"].contains(&state) };
-                let v = if free { end(talk(socket, &head, None, !as_json))? } else { locked(head)? };
+                let free = if *what == "keep" { !["on-trial", "set-aside"].contains(&state) } else { !["on-trial", "kept"].contains(&state) };
+                let v = if free {
+                    match talk(socket, &head, None, !as_json) {
+                        // the service wants one after all (its list changed since, or it means another entry): ask
+                        Ok(v) if v["code"] == "password" => locked(head)?,
+                        r => end(r)?,
+                    }
+                } else {
+                    locked(head)?
+                };
                 if as_json {
                     println!("{v}");
+                } else if *what == "keep" && state == "set-aside" {
+                    println!("Kept. This driver is used after the next restart, instead of the one that comes with Anathema.");
                 } else if *what == "keep" {
                     println!("Kept. This driver is now used at every start. To take it out again: anathema-driver remove {}", words::quoted(n));
                 } else if v["state"]["restart_needed"] == true || state == "on-trial" {
@@ -276,9 +313,19 @@ pub fn run(args: Vec<String>) -> i32 {
                 }
                 Ok(0)
             }
+            ["retry"] => {
+                let v = locked(json!({"v": 1, "do": "retry"}))?;
+                if as_json { println!("{v}") } else { println!("{}", words::AFTER_RETRY) }
+                Ok(0)
+            }
             ["cancel"] => {
                 let v = end(talk(socket, &json!({"v": 1, "do": "cancel"}), None, !as_json))?;
                 if as_json { println!("{v}") } else { println!("Cancelled. The next restart is without the driver.") }
+                Ok(0)
+            }
+            ["use-all"] => {
+                let v = end(talk(socket, &json!({"v": 1, "do": "use-all"}), None, !as_json))?;
+                if as_json { println!("{v}") } else { println!("The next restart uses all drivers again.") }
                 Ok(0)
             }
             [] | ["list"] => {
@@ -291,8 +338,20 @@ pub fn run(args: Vec<String>) -> i32 {
                 if all.is_empty() {
                     println!("You have added no drivers.");
                 }
+                let out = &v["state"]["left_out"];
+                if let Some((_, text, _)) = words::left_out(out).filter(|_| out["back"] != true) {
+                    println!("{text}");
+                }
+                for d in v["state"]["turned_off"].as_array().into_iter().flatten() {
+                    println!("{}: turned off because the last starts failed. To try once more: anathema-driver retry", d["name"].as_str().unwrap_or("?"));
+                }
                 for d in &all {
-                    println!("{} {}: {}", d["name"].as_str().unwrap_or("?"), d["version"].as_str().unwrap_or(""), words::state(d).to_string() + &words::unused(d));
+                    // with two of one name the id is what tells them apart
+                    let id = match d["id"].as_str() {
+                        Some(id) if all.iter().any(|o| o["id"] != d["id"] && o["name"] == d["name"]) => format!(" ({id})"),
+                        _ => String::new(),
+                    };
+                    println!("{}{id} {}: {}", d["name"].as_str().unwrap_or("?"), d["version"].as_str().unwrap_or(""), words::state(d).to_string() + &words::unused(d));
                 }
                 if let Some(w) = v["state"]["why_not"].as_str() {
                     println!("{}", words::fault(&json!({"code": w})));
@@ -317,4 +376,22 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     })();
     done.unwrap_or_else(|c| c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kept driver, then a newer build of it whose trial failed: "remove" said the password was wrong without asking for one.
+    #[test]
+    fn the_entry_that_needs_a_password_is_found_behind_an_old_trial() {
+        let (kept, failed, trial) = (json!({"state": "kept"}), json!({"state": "trial-failed"}), json!({"state": "on-trial"}));
+        for hits in [vec![&kept, &failed], vec![&failed, &kept]] {
+            assert_eq!(meant("remove", hits).unwrap()["state"], "kept");
+        }
+        assert_eq!(meant("remove", vec![&kept, &trial]).unwrap()["state"], "on-trial");
+        assert_eq!(meant("keep", vec![&trial, &failed]).unwrap()["state"], "on-trial");
+        assert_eq!(meant("remove", vec![&failed]).unwrap()["state"], "trial-failed");
+        assert!(meant("remove", vec![]).is_none());
+    }
 }

@@ -95,8 +95,9 @@ fn size_later(c: &mut dyn Config, bar: u8) -> Option<u64> {
     Some(small.map_or(now, |s| s.min(now)))
 }
 
-pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
-    let mut out = Survey::default();
+pub mod bar32;
+
+fn functions(pci: &mut dyn Pci, first: u8, last: u8) -> Vec<(Bdf, bool)> {
     let mut found: Vec<(Bdf, bool)> = Vec::new();
     for b in first..=last {
         for d in 0..32 {
@@ -115,6 +116,18 @@ pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
             }
         }
     }
+    found
+}
+
+pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
+    survey_with_bar32(pci, first, last, None)
+}
+
+/// The trial's XTX has a known 32 GiB allocation. Do not toggle its memory
+/// decode to size companion BARs. Other functions still go through the survey.
+pub fn survey_with_bar32(pci: &mut dyn Pci, first: u8, last: u8, keep: Option<&bar32::Sample>) -> Survey {
+    let mut out = Survey::default();
+    let found = functions(pci, first, last);
     // buses behind each bridge, nothing if the firmware left it without
     let behind = |pci: &mut dyn Pci, at: Bdf| {
         let r = pci.read32(at, 0x18);
@@ -152,6 +165,14 @@ pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
         let Some(card) = family.iter().map(|f| f.0).find(|&f| rebar::is_display(&mut Function(pci, f))) else { continue };
         let mut sizes: Vec<u64> = Vec::new();
         for &(f, bridge) in &family {
+            if let Some(s) = keep.filter(|s| s.card == f) {
+                sizes.push(bar32::WIDTH);
+                if let Some(bytes) = s.bar2_bytes {
+                    sizes.push(bytes);
+                }
+                out.too_large.push((f, 0, s.base, bar32::WIDTH));
+                continue;
+            }
             let mut n = 0u8;
             while n < if bridge { 1 } else { 5 } {
                 let reg = 0x10 + 4 * n as u16;
@@ -182,7 +203,7 @@ pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
     }
     // a device without memory decode whose BAR lies in no window of a bridge on the root bus
     for &(at, _) in found.iter().filter(|f| !f.1 && bridges.iter().any(|b| (b.0..=b.1).contains(&f.0 .0))) {
-        if pci.read32(at, 4) & 2 != 0 {
+        if keep.is_some_and(|s| s.card == at) || pci.read32(at, 4) & 2 != 0 {
             continue;
         }
         let mut n = 0;
@@ -270,11 +291,18 @@ pub fn with_places_above_4g(args: &str, s: &Survey, ram_end: u64, reserved: &[Ra
     let all: Vec<Range> = fixed.iter().chain(&s.taken).copied().collect();
     // IOPCIFamily first leaves everything where it is; if a device has no room then, it places all of them anew
     let homeless = s.homeless.iter().map(|&size| Need { card: (0, 0, 0), size, align: size });
-    let others: Vec<Need> = s.taken.iter().map(movable).chain(homeless).collect();
-    let why = match s.needs.iter().max_by_key(|n| n.size) {
+    // macOS never finds a place for a card's BAR over 1 GiB. A second card without one (a laptop's processor graphics
+    // beside a chip with a fixed 8 GiB BAR) still has to be reachable: it usually has the picture
+    let stuck = |n: &Need| s.needs.iter().any(|m| m.card == n.card && m.align > rebar::MACOS_MAX);
+    let needs: Vec<Need> = s.needs.iter().filter(|n| !stuck(n)).copied().collect();
+    let small = s.needs.iter().filter(|n| stuck(n) && n.align <= rebar::MACOS_MAX).copied();
+    let others: Vec<Need> = s.taken.iter().map(movable).chain(homeless).chain(small).collect();
+    // a BAR without a place makes macOS place everything anew
+    let stays = s.homeless.is_empty() && s.too_large.is_empty();
+    let why = match needs.iter().max_by_key(|n| n.size) {
         _ if choice == Some("1") => String::from("anxpci64=1"),
         // places above 4 GiB do not help there: IOPCIFamily refuses the size itself
-        _ if !s.too_large.is_empty() => {
+        None if !s.too_large.is_empty() => {
             return (args.into(), String::from("pci64: a graphics card's BAR stays over 1 GiB, boot line left alone"));
         }
         None => return (args.into(), String::from("pci64: no graphics card above 4 GiB, boot line left alone")),
@@ -285,7 +313,7 @@ pub fn with_places_above_4g(args: &str, s: &Survey, ram_end: u64, reserved: &[Ra
                 "graphics card {:02x}:{:02x}.{} is above 4 GiB and needs {} MiB in one piece, largest free piece below {:#x}-{:#x}",
                 b, d, f, n.size >> 20, hole.0, hole.1
             );
-            if s.homeless.is_empty() && fits(&s.needs, ram_end, &all) || fits_anew(&s.needs, &others, ram_end, &fixed) {
+            if stays && fits(&needs, ram_end, &all) || fits_anew(&needs, &others, ram_end, &fixed) {
                 return (args.into(), format!("pci64: {}: fits, boot line left alone", text));
             }
             text

@@ -80,7 +80,7 @@ Check the [device notes](docs/hardware.md#devices). A desktop can use software r
 
 ### Will iCloud, iMessage or the App Store work?
 
-That idea is parked. Apple services check the machine's identity, and making one up (or borrowing a real Mac's) goes against Apple's terms and can get your Apple account locked. The project won't ship fake or borrowed serial numbers.
+Don't count on it. Apple services check the machine's identity, and Anathema ships no serial numbers, and never one of a real Mac. The graphical installer has a tick, off by default, that lets your own PC generate one. It is checked against no server, we don't know whether Apple's services accept it, it goes against Apple's terms, and it can get your Apple account locked.
 
 ### Can it install to my internal SSD?
 
@@ -94,9 +94,15 @@ Use test accounts with unique, disposable passwords. Rebuild older sticks to pic
 
 The kernel has storage drivers and can see internal disks. Writing USB media and installing to a target are separate destructive operations. Back up your data and disconnect drives you want to protect.
 
+### Does FileVault work?
+
+No. The disk macOS starts from is **not encrypted**, and FileVault can't change that on Anathema yet. Older versions let you turn the switch on in System Settings and then encrypted nothing: if you did that, your data isn't protected. The switch is now off and can't be turned on. macOS says "This setting has been configured by a profile" beside it; that is Anathema's own setting, nobody manages your PC.
+
+Other drives can be encrypted: use APFS (Encrypted) in Disk Utility, or Encrypt in Finder. Keep the password, there is no other way in.
+
 ### Is it legal?
 
-Anathema contains no Apple code, firmware or images. Apple's license for macOS says it may be used on Apple-branded hardware. Anathema is research into how the platform works. What you do with it is your responsibility. This is not legal advice.
+Anathema contains no Apple code or images, and this repository contains no firmware. The installer contains the unmodified firmware files of Wi-Fi, Bluetooth and NVIDIA graphics makers, with their license texts. Apple's license for macOS says it may be used on Apple-branded hardware. Anathema is research into how the platform works. What you do with it is your responsibility. This is not legal advice.
 
 ### What is the license?
 

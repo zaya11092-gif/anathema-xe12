@@ -4,6 +4,7 @@
 
 use crate::app::{bullet, Act, App, Dialog, Foot, NetView, Screen};
 use crate::backend::Cmd;
+use crate::cert::CertError;
 use crate::model::*;
 use crate::theme::*;
 use crate::widgets::{self as w, Btn, Field, Mark, Tone};
@@ -44,18 +45,37 @@ impl App {
                     let ok = self.wifi_password.chars().count() >= if net.security == WifiSecurity::Wep { 5 } else { 8 };
                     Foot::default().back(true).button(Btn::Primary, "Join", ok && s.net.wifi.joining.is_none(), Act::NetJoin)
                 }
+                NetView::SignIn(_) => {
+                    let l = &self.wifi_login;
+                    let ok = !l.user.trim().is_empty() && !self.wifi_password.is_empty() && server_domain(&l.user, &l.server).is_some();
+                    Foot::default().back(true).button(Btn::Primary, "Join", ok && s.net.wifi.joining.is_none(), Act::NetJoin)
+                }
                 NetView::Hidden => {
                     let ok = !self.hidden_ssid.trim().is_empty() && (self.wifi_password.is_empty() || self.wifi_password.chars().count() >= 8);
                     Foot::default().back(true).button(Btn::Primary, "Join", ok && s.net.wifi.joining.is_none(), Act::NetJoin)
                 }
-                NetView::Main => Foot::default().back(true).button(Btn::Primary, "Next", s.net.ready() || s.media.is_some(), Act::Next),
+                NetView::Main => {
+                    let can = s.net.ready() || s.media.is_some();
+                    let f = Foot::default().link("Save a hardware report", Act::SaveReport);
+                    // without a way to install, "Next" is off: this is how the chips can still be seen
+                    let f = if can { f } else { f.link("Check this PC", Act::LookAtPc) };
+                    f.back(true).button(Btn::Primary, "Next", can, Act::Next)
+                }
             },
+            // a processor macOS stops on every time: there is no way on, only out
+            Screen::ThisPc if s.hw.done && self.wont_start().is_some_and(|w| w.refused) => {
+                Foot::default().link("Save a hardware report", Act::SaveReport).back(true).button(Btn::Primary, "Shut down", true, Act::PowerOff)
+            }
             // a PC macOS probably won't start on: the safe choice is the main button, going on is the deliberate one
             Screen::ThisPc if s.hw.done && !self.tried_anyway && self.wont_start().is_some() => {
-                Foot::default().back(true).button(Btn::Plain, "Try anyway", true, Act::TryAnyway).button(Btn::Primary, "Shut down", true, Act::PowerOff)
+                Foot::default().link("Save a hardware report", Act::SaveReport).back(true).button(Btn::Plain, "Try anyway", !self.looking_only || s.net.ready() || s.media.is_some(), Act::TryAnyway).button(Btn::Primary, "Shut down", true, Act::PowerOff)
             }
             // a check that could not be made is no reason to stop either: the screen says "you can still go on"
-            Screen::ThisPc => Foot::default().back(true).button(Btn::Primary, "Next", s.hw.done || s.hw.error.is_some(), Act::Next),
+            Screen::ThisPc => {
+                let can = !self.looking_only || s.net.ready() || s.media.is_some();
+                Foot::default().link("Save a hardware report", Act::SaveReport).back(true).button(Btn::Primary, "Next", can && (s.hw.done || s.hw.error.is_some()), Act::Next)
+            }
+            Screen::Licence if self.texts_open => Foot::default().back(true),
             // Agree has no ring and is not the default: Return never accepts (6.3)
             Screen::Licence => {
                 let ready = matches!(s.licence, Licence::Ready { .. });
@@ -64,9 +84,14 @@ impl App {
             Screen::Disk => {
                 // never the default where it would erase what "Start over" keeps: Return must not lead there
                 let kind = if self.erase_is_a_trap().is_some() { Btn::Plain } else { Btn::Primary };
-                Foot::default().link("Look again", Act::Rescan).back(true).button(kind, "Install…", self.chosen_disk().is_some() && self.may_install() && self.agreed_sha256.is_some(), Act::AskErase)
+                let foot = Foot::default().link("Look again", Act::Rescan).back(true);
+                if self.starting_over().is_some() {
+                    // it only opens the question; nothing is erased without the answer
+                    return foot.button(Btn::Primary, "Start over…", true, Act::StartOver);
+                }
+                foot.button(kind, "Install…", self.chosen_disk().is_some() && self.may_install() && self.agreed_sha256.is_some(), Act::AskErase)
             }
-            Screen::Region => Foot::default().button(Btn::Primary, "Next", true, Act::Next),
+            Screen::Region => Foot::default().button(Btn::Primary, "Next", !self.region().zone.is_empty(), Act::Next),
             Screen::Account => Foot::default().back(true).button(Btn::Primary, "Install", true, Act::SubmitAccount),
             Screen::Install => match s.install.phase {
                 Phase::Failed => {
@@ -199,11 +224,19 @@ impl App {
         match self.net_view.clone() {
             NetView::Manual => return self.network_manual(ui),
             NetView::Password(net) => return self.network_password(ui, net),
+            NetView::SignIn(net) => return self.network_sign_in(ui, net),
             NetView::Hidden => return self.network_hidden(ui),
             NetView::Main => {}
         }
         let n = self.snap.net.clone();
         let media = self.snap.media.is_some();
+        // what this PC's cards need and the USB drive lacks; the graphics card's can't be helped here
+        let stick_short = self.snap.stick_gaps.and_then(|g| Some((g.radios()?, match (g.wifi, g.bluetooth) {
+            (true, false) => "Wi-Fi card",
+            (false, true) => "Bluetooth adapter",
+            _ => "Wi-Fi card and Bluetooth adapter",
+        })));
+        self.report_saved(ui);
         if media && !n.ready() {
             let said = w::para(ui, Type::Title, INK, OFFLINE_OK);
             w::status(ui, OFFLINE_OK, said.rect);
@@ -258,7 +291,12 @@ impl App {
                     Some(p) => {
                         w::notice(ui, Tone::Warn, "Not connected yet.", p, |_| {});
                     }
-                    None if media => {}
+                    // the copy on the drive has no Wi-Fi firmware: offline, nobody would be asked and macOS had no Wi-Fi
+                    None if media => {
+                        if let Some((radios, cards)) = stick_short {
+                            w::notice(ui, Tone::Note, &format!("Want {radios} in macOS? Connect now."), &format!("The {cards} in this PC needs firmware from its maker, and this USB drive doesn’t have it. Once connected, it’s downloaded during installation."), |_| {});
+                        }
+                    }
                     None => {
                         w::para(ui, Type::Title, INK, "macOS is downloaded from Apple, so this PC needs a connection. Plug in an Ethernet cable, or choose a Wi-Fi network.");
                     }
@@ -271,7 +309,11 @@ impl App {
         w::text_nowrap(ui, Type::SysHeading, INK, "Ethernet");
         let wired: Vec<&Iface> = n.ifaces.iter().filter(|i| i.kind != IfKind::Wifi).collect();
         let linked = wired.iter().any(|i| i.carrier);
-        let line = if wired.is_empty() {
+        // an adapter that is there but can't be used is named below: not also "none was found"
+        let unused = wired.is_empty() && crate::report::unused_network(&self.snap.inventory).iter().any(|u| !u.wifi);
+        let line = if unused {
+            "A USB network adapter works, and so does a phone with USB tethering switched on."
+        } else if wired.is_empty() {
             "No wired network adapter was found. A USB network adapter works, and so does a phone with USB tethering switched on."
         } else if linked {
             "A cable is plugged in. If your network hands out addresses it is used by itself. Otherwise enter the settings by hand."
@@ -279,6 +321,7 @@ impl App {
             "No cable is plugged in. Plug one in and it is used at once. A phone with USB tethering switched on counts as a cable."
         };
         w::para(ui, Type::Body, INK2, line);
+        self.unused_adapters(ui, &n, false);
         // an iPhone on the USB cable that is not sharing yet: it waits for an answer on its own screen
         if n.phase != NetPhase::Offline && wired.iter().any(|i| i.driver == "ipheth" && !i.carrier) {
             w::notice(ui, Tone::Note, "An iPhone is connected by USB.", "Unlock it and tap Trust on its screen, then switch on Personal Hotspot in its Settings. Its connection is used as soon as it shares it.", |_| {});
@@ -303,6 +346,7 @@ impl App {
         if let Some(e) = &n.wifi.error {
             w::notice(ui, Tone::Warn, "", e, |_| {});
         }
+        let unused = self.unused_adapters(ui, &n, true);
         if n.wifi.iface.is_none() {
             // why there is no Wi-Fi, when the reason is the installer's own and not the PC's
             match n.wifi.pack {
@@ -310,7 +354,10 @@ impl App {
                 WifiPack::NotCarried => {
                     w::para(ui, Type::Body, INK2, "Wi-Fi isn’t available when the installer is started over the network. It is on the USB version.");
                 }
-                WifiPack::Present if n.wifi.gaps.is_empty() => {
+                WifiPack::Present if n.wifi.gaps.is_empty() && !unused && n.wifi.looking => {
+                    w::waiting(ui, "Looking for a Wi-Fi adapter…", "Some take up to a minute to start.");
+                }
+                WifiPack::Present if n.wifi.gaps.is_empty() && !unused => {
                     w::para(ui, Type::Body, INK2, "No Wi-Fi adapter was found in this PC.");
                 }
                 WifiPack::Present => {}
@@ -331,7 +378,7 @@ impl App {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
             for net in &n.wifi.nets {
-                let usable = net.security != WifiSecurity::Enterprise && n.wifi.joining.is_none();
+                let usable = n.wifi.joining.is_none();
                 let joining = n.wifi.joining.as_deref() == Some(&net.ssid);
                 let connected = n.wifi.connected.as_deref() == Some(&net.ssid) && n.active_kind() == Some(IfKind::Wifi);
                 let (r, _) = w::card(ui, ("wifi", &net.ssid), &net.ssid, connected, usable, |ui| {
@@ -343,13 +390,13 @@ impl App {
                             w::text_nowrap(ui, Type::Title, if usable || connected || joining { INK } else { MUTED }, &net.ssid);
                             let kind = match net.security {
                                 WifiSecurity::Open => "No password",
-                                WifiSecurity::Enterprise => "Needs a company sign-in, which this installer can’t do",
+                                WifiSecurity::Enterprise => "User name and password needed",
                                 _ => "Password needed",
                             };
-                            w::text_nowrap(ui, Type::SysLabel, if net.security == WifiSecurity::Enterprise { MUTED } else { INK2 }, kind);
+                            w::text_nowrap(ui, Type::SysLabel, INK2, kind);
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let word = if joining { "Joining…" } else if connected { "Connected" } else if net.security == WifiSecurity::Enterprise { "Unavailable" } else { "Join" };
+                            let word = if joining { "Joining…" } else if connected { "Connected" } else { "Join" };
                             w::text_nowrap(ui, Type::SysBodyBold, if usable || connected || joining { INK } else { MUTED }, word);
                         });
                     });
@@ -359,8 +406,17 @@ impl App {
                         self.backend.send(Cmd::WifiJoin(net.clone(), String::new()));
                     } else {
                         self.wifi_password.clear();
-                        self.net_view = NetView::Password(net.clone());
-                        self.focus_request = Some("Password");
+                        if net.security == WifiSecurity::Enterprise {
+                            self.wifi_login.server.clear();
+                            self.wifi_login.ca = None;
+                            self.wifi_certs = false;
+                            self.wifi_cert_error = None;
+                            self.net_view = NetView::SignIn(net.clone());
+                            self.focus_request = Some("User name");
+                        } else {
+                            self.net_view = NetView::Password(net.clone());
+                            self.focus_request = Some("Password");
+                        }
                     }
                 }
             }
@@ -403,6 +459,35 @@ impl App {
             }
             WifiGap::NotStarted { chip } => {
                 w::notice(ui, Tone::Note, "The Wi-Fi card didn’t start.", &format!("This PC has a Wi-Fi card ({chip}), but it can’t be used in this installer right now. Connect an Ethernet cable, or tether a phone by USB."), |_| {});
+            }
+        }
+    }
+
+    /// Names the adapters that are in the PC and can't be used here, so their ids can be read off a photo.
+    fn unused_adapters(&mut self, ui: &mut Ui, n: &NetState, wifi: bool) -> bool {
+        let mut any = false;
+        for u in crate::report::unused_network(&self.snap.inventory) {
+            // one that already has its own words above is not said twice
+            let id = u.words.split(['[', ']']).nth(1).unwrap_or_default();
+            if u.wifi != wifi || n.wifi.gaps.iter().any(|g| g.chip().contains(id)) {
+                continue;
+            }
+            any = true;
+            let kind = if wifi { "Wi-Fi adapter" } else { "network adapter" };
+            told(ui, Tone::Note, "", &format!("This PC has a {kind} the installer can’t use: {}.", u.words));
+        }
+        any
+    }
+
+    fn report_saved(&mut self, ui: &mut Ui) {
+        match &self.snap.report {
+            ReportSave::Idle => {}
+            ReportSave::Saving => w::waiting(ui, "Saving the hardware report…", "This takes a few seconds."),
+            ReportSave::Saved(name) => {
+                told(ui, Tone::Note, "Hardware report saved.", &format!("It is on the installer’s USB drive: the folder logs, file {name}. To read it, plug the drive into any computer. It has no serial numbers, names or addresses in it."));
+            }
+            ReportSave::Failed(why) => {
+                told(ui, Tone::Warn, "The hardware report couldn’t be saved.", &format!("{why} You can take a photo of “Check this PC” instead."));
             }
         }
     }
@@ -496,6 +581,10 @@ impl App {
     pub(crate) fn join_wifi(&mut self) {
         match self.net_view.clone() {
             NetView::Password(net) => self.backend.send(Cmd::WifiJoin(net, self.wifi_password.clone())),
+            NetView::SignIn(net) => {
+                let login = Login { password: self.wifi_password.clone(), ..self.wifi_login.clone() };
+                self.backend.send(Cmd::WifiSignIn(net, login));
+            }
             NetView::Hidden => {
                 let net = WifiNet { ssid: self.hidden_ssid.trim().to_string(), signal: 0, security: if self.wifi_password.is_empty() { WifiSecurity::Open } else { WifiSecurity::Psk } };
                 self.backend.send(Cmd::WifiJoin(net, self.wifi_password.clone()));
@@ -527,6 +616,110 @@ impl App {
         }
     }
 
+    fn network_sign_in(&mut self, ui: &mut Ui, net: WifiNet) {
+        let n = self.snap.net.wifi.clone();
+        w::text(ui, Type::Item, INK, format!("Sign in to “{}”.", net.ssid));
+        w::para(ui, Type::Body, INK2, "Use the user name and password your school or workplace gave you. A school’s user name often looks like an email address.");
+        w::para(ui, Type::Body, INK2, "macOS will ask for this sign-in once more after the installation, so keep it at hand.");
+        let r = Field::new("User name").width(360.0).no_line().show(ui, &mut self.wifi_login.user);
+        if self.take_focus("User name") {
+            r.request_focus();
+        }
+        let r = Field::new("Password").password(!self.wifi_show).width(360.0).no_line().show(ui, &mut self.wifi_password);
+        // after a sign-in that did not work, typing goes into the password again without a click
+        let failed = self.wifi_was_joining && n.joining.is_none() && n.error.is_some();
+        if failed {
+            r.request_focus();
+        }
+        self.wifi_was_joining = n.joining.is_some();
+        if let Some(e) = &n.error {
+            let e = w::para(ui, Type::Small, RED, e.clone());
+            // on a small screen the reason may be below the edge
+            if failed {
+                e.scroll_to_me(None);
+            }
+        }
+        w::tick(ui, &mut self.wifi_show, "Show the password");
+        // without an @ in the user name there is nothing else to check the server against
+        let user = self.wifi_login.user.trim();
+        let needed = !user.is_empty() && server_domain(user, "").is_none();
+        let help = if needed { "Needed with this user name: your network’s instructions give it." } else { "Only if your network’s instructions give one." };
+        Field::new("Server name").width(360.0).help(help).show(ui, &mut self.wifi_login.server);
+        w::para(ui, Type::Small, INK2, "Your password is sent only to a server that proves it belongs to this name.");
+        self.certificate_choice(ui);
+        w::details(ui, "Sign-in method", &mut self.wifi_more);
+        if self.wifi_more {
+            for m in EapMethod::ALL {
+                if w::row(ui, m.label(), self.wifi_login.method == m).clicked() {
+                    self.wifi_login.method = m;
+                }
+            }
+        }
+        if n.joining.is_some() {
+            w::waiting(ui, "Joining the network…", "This takes a few seconds.");
+        }
+        if self.snap.net.wifi.connected.as_deref() == Some(&net.ssid) && self.snap.net.phase == NetPhase::Online {
+            self.wifi_password.clear();
+            self.net_view = NetView::Main;
+            self.net_change = false;
+        }
+    }
+
+    /// What the network's certificate is checked against: the public authorities, or a file from a USB drive.
+    fn certificate_choice(&mut self, ui: &mut Ui) {
+        if let Some(ca) = self.wifi_login.ca.clone() {
+            w::para(ui, Type::Small, INK, format!("The network’s certificate is checked against your file “{}”.", ca.file));
+            if w::link(ui, "Don’t use this file").clicked() {
+                self.wifi_login.ca = None;
+            }
+            return;
+        }
+        if !self.wifi_certs {
+            if w::link(ui, "Use a certificate file from your school or workplace").clicked() {
+                self.wifi_certs = true;
+                self.wifi_cert_error = None;
+                self.backend.send(Cmd::CertScan);
+            }
+            return;
+        }
+        let n = &self.snap.net.wifi;
+        let (looking, found) = (n.cert_looking, n.cert_files.clone());
+        w::para(ui, Type::Small, INK2, "Copy the file (.pem, .crt, .cer or .mobileconfig) to the top folder of this installer’s USB drive or of another USB drive formatted as FAT32.");
+        match found {
+            _ if looking => w::waiting(ui, "Looking on the USB drives…", ""),
+            None => {}
+            Some(found) => {
+                if found.is_empty() {
+                    w::para(ui, Type::Small, INK, "No certificate file was found.");
+                }
+                for f in &found {
+                    if w::row(ui, &format!("{} on {}", f.name, f.on), false).clicked() {
+                        match &f.pem {
+                            Ok(pem) => {
+                                self.wifi_login.ca = Some(Ca { file: f.name.clone(), pem: pem.clone() });
+                                self.wifi_certs = false;
+                                self.wifi_cert_error = None;
+                            }
+                            Err(e) => {
+                                self.wifi_cert_error = Some(match e {
+                                    CertError::TooLarge => format!("“{}” is too large to be a certificate file.", f.name),
+                                    CertError::Damaged => format!("“{}” is not a certificate file, or it is damaged. Get a fresh copy from your school or workplace.", f.name),
+                                })
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = &self.wifi_cert_error {
+                    w::para(ui, Type::Small, RED, e.clone());
+                }
+                if w::link(ui, "Look again").clicked() {
+                    self.wifi_cert_error = None;
+                    self.backend.send(Cmd::CertScan);
+                }
+            }
+        }
+    }
+
     fn network_hidden(&mut self, ui: &mut Ui) {
         w::text(ui, Type::Item, INK, "Join a network that hides its name.");
         w::para(ui, Type::Body, INK2, "Type the name exactly, capitals included. Leave the password empty for a network without one.");
@@ -548,22 +741,33 @@ impl App {
     // ---- check this PC (6.2) ---------------------------------------------------------------------------------
     /// Why macOS will probably not start on this PC, if the check says so. This warns and does not stop: it is a beta,
     /// and people may try a PC we have no hope for once they have been told plainly. What does stop an installation
-    /// is only what makes the installation itself impossible (no drive that can take it, no connection, no licence).
+    /// is only what makes the installation itself impossible (no drive that can take it, no connection, no licence), and
+    /// a Pentium or Celeron without AVX: there macOS stops at its first program every time, so an erased drive would be
+    /// all that is left of the attempt.
     pub fn wont_start(&self) -> Option<WontStart> {
         let hw = &self.snap.hw;
         hw.items.iter().find(|i| matches!(i.item.as_str(), "cpu" | "firmware") && i.status == Support::Unsupported).map(|i| match i.item.as_str() {
+            "cpu" if i.detail.contains("Pentium or Celeron without AVX") => WontStart {
+                refused: true,
+                why: format!("macOS 27 needs a processor feature called AVX, and this PC’s processor ({}) doesn’t have it. macOS would stop and restart over and over. Intel Core i3, i5 and i7 processors of the same age have AVX. Nothing has been changed on this PC.", processor_name(&i.name)),
+                short: "macOS can’t start on this PC’s processor.".into(),
+                record: format!("{}: {}", i.name, i.detail),
+            },
             // the shared table's verdict for an Intel model the macOS kernel has no entry for
             "cpu" if i.detail.contains("kernel does not know") => WontStart {
+                refused: false,
                 why: format!("macOS most likely doesn’t start on this processor ({}). The installation will probably finish all the same.", processor_name(&i.name)),
                 short: "macOS most likely doesn’t start on this PC’s processor.".into(),
                 record: format!("{}: {}", i.name, i.detail),
             },
             "cpu" => WontStart {
+                refused: false,
                 why: format!("macOS can’t run on this PC’s processor ({}). The installation may finish, but macOS won’t start. There is nothing to change in the PC for that; another PC may work.", processor_name(&i.name)),
                 short: "macOS won’t start on this PC’s processor.".into(),
                 record: format!("{}: {}", i.name, i.detail),
             },
             _ => WontStart {
+                refused: false,
                 why: "This PC was started the old way (BIOS or “legacy” mode), and macOS needs UEFI. Choose UEFI in the PC’s setup screen, then start the installer again. If you go on as it is, macOS won’t start until that is changed.".into(),
                 short: "macOS won’t start while this PC is in BIOS (“legacy”) mode.".into(),
                 record: format!("firmware: {}", i.name),
@@ -572,6 +776,10 @@ impl App {
     }
 
     fn this_pc(&mut self, ui: &mut Ui) {
+        self.report_saved(ui);
+        if self.looking_only && !self.snap.net.ready() && self.snap.media.is_none() {
+            told(ui, Tone::Note, "", "You are only looking: nothing can be installed without a connection. To install, go back and connect this PC.");
+        }
         let hw = self.snap.hw.clone();
         if hw.running || (!hw.done && hw.error.is_none()) {
             return w::waiting(ui, "Looking at this PC’s parts…", "This takes a few seconds.");
@@ -592,12 +800,12 @@ impl App {
             return;
         }
         let rows: Vec<Row> = hw.items.iter().map(describe).collect();
-        let bad: Vec<&str> = {
-            let mut v: Vec<&str> = rows.iter().filter(|r| r.status == Support::Unsupported).map(|r| r.short).collect();
-            v.dedup();
-            v
-        };
-        if let Some(warn) = self.wont_start() {
+        // the chips without full support show their ids on the page, for a photo
+        let ids: Vec<Option<String>> = hw.items.iter().map(|i| (i.status != Support::Supported && !matches!(i.item.as_str(), "cpu" | "ram" | "firmware" | "secure-boot")).then(|| crate::report::id_line(&self.snap.inventory, &i.name)).flatten()).collect();
+        let bad = missing(&rows);
+        if let Some(warn) = self.wont_start().filter(|w| w.refused) {
+            w::notice(ui, Tone::Warn, "macOS can’t be installed on this PC.", &warn.why, |_| {});
+        } else if let Some(warn) = self.wont_start() {
             w::notice(ui, Tone::Warn, "macOS probably won’t start on this PC.", &format!("{} Nothing has been changed so far. If you go on, the drive you choose later is erased.", warn.why), |_| {});
         } else if hw.items.iter().any(|i| i.item == "cpu" && i.status != Support::Supported) {
             let missing = if bad.is_empty() { String::new() } else { format!(" {} won’t work yet.", upper_first(&join_and(&bad))) };
@@ -637,6 +845,9 @@ impl App {
                         if !r.detail.is_empty() {
                             w::text(ui, Type::Small, INK2, &r.detail);
                         }
+                        if let Some(id) = &ids[k] {
+                            w::text(ui, Type::Small, INK, id);
+                        }
                         if !r.technical.is_empty() {
                             let key = format!("part-{k}");
                             let mut open = self.open_details.contains(&key);
@@ -662,6 +873,10 @@ impl App {
 
     // ---- license (6.3) ---------------------------------------------------------------------------------------
     fn licence(&mut self, ui: &mut Ui) {
+        if let Some(texts) = self.snap.firmware_texts.clone().filter(|_| self.texts_open) {
+            w::para(ui, Type::Title, INK, "Licenses of the chip makers’ firmware");
+            return self.terms_box(ui, &texts, "firmware", "They are installed on this PC along with the firmware.");
+        }
         match self.snap.licence.clone() {
             Licence::Idle | Licence::Loading => w::waiting(ui, "Getting Apple’s license…", "This takes a few seconds."),
             Licence::Failed(e) => {
@@ -692,6 +907,15 @@ impl App {
                     w::text_nowrap(ui, Type::Mono, MUTED, BUILD);
                 });
                 w::para(ui, Type::Title, INK, "Read Apple’s terms before continuing. Choose Agree only if you accept them.");
+                if self.snap.firmware_texts.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = S8;
+                        w::text_nowrap(ui, Type::Small, MUTED, "The chip makers’ firmware is installed too.");
+                        if w::link(ui, "Their licenses").clicked() {
+                            self.texts_open = true;
+                        }
+                    });
+                }
                 self.terms_box(ui, &text, "apple", "macOS isn’t downloaded, and nothing on this PC’s drives is changed, until you choose a drive and confirm.");
             }
         }
@@ -749,7 +973,7 @@ impl App {
         let offered = |d: &Disk| d.refusal.is_none() || !d.regions().is_empty();
         let usable = disks.iter().filter(|d| offered(d)).count();
         if disks.is_empty() {
-            w::notice(ui, Tone::Note, "No drives found.", "This PC shows no internal drive. If it has one, its storage may be set to RAID in the PC’s setup screen (BIOS): switch that to AHCI and start again, or choose Look again.", |_| {});
+            w::notice(ui, Tone::Note, "No drives found.", "This PC shows no internal drive. If it has one, its storage may be set to RAID in the PC’s setup screen (BIOS): switch that to AHCI and start again, or choose Look again. Back up first: an installed Windows may not start after the change.", |_| {});
             return;
         }
         w::para(ui, Type::Title, INK, format!("Choose where macOS goes: a whole drive of {} or more, which is erased, or {} of free space on a drive that has another system, which keeps everything else. Nothing changes until you confirm.", human_size(DISK_MIN), human_size(REGION_MIN)));
@@ -763,7 +987,9 @@ impl App {
         // another place or into erasing the whole drive
         self.sync_place();
         self.look_for_others();
-        let layout_now = self.chosen_layout();
+        // while "Start over" is chosen nothing is about to be installed: no sizes, no warning about erasing
+        let starting = self.starting_over().is_some();
+        let layout_now = self.chosen_layout().filter(|_| !starting);
         let place_now = self.chosen_place();
         let mut new_beside = self.beside;
         let mut picked: Option<Disk> = None;
@@ -803,7 +1029,10 @@ impl App {
                     });
                     // on a line of its own, so that a narrow screen never cuts it off
                     if name != d.friendly() {
-                        w::text(ui, Type::SysBodyBold, if ok { INK } else { MUTED }, format!("Serial number ending {}", serial_end(&disks, d)));
+                        w::text(ui, Type::SysBodyBold, if ok { INK } else { MUTED }, match place(d) {
+                            Some(place) => format!("Disk {place}, no serial number"),
+                            None => format!("Serial number ending {}", serial_end(&disks, d)),
+                        });
                     }
                     if let Some(why) = d.refusal.as_ref().filter(|_| !ok) {
                         w::text(ui, Type::Small, MUTED, refusal_text(why));
@@ -818,8 +1047,9 @@ impl App {
                                 // erasing: no word of free room, which reads as if what is there stayed
                                 Place::Whole => (!erasing_destroys(d)).then(|| d.size - l.esp - l.macos),
                             };
-                            let left = left.map(|b| format!("{SEP}free {}", human_size(b))).unwrap_or_default();
-                            w::text_nowrap(ui, Type::SysLabel, INK2, format!("After installing: macOS {}{left}", human_size(l.macos)));
+                            // macOS takes what is behind it over: nothing stays free then
+                            let left = left.filter(|_| l.grows_to().is_none()).map(|b| format!("{SEP}free {}", human_size(b))).unwrap_or_default();
+                            w::text_nowrap(ui, Type::SysLabel, INK2, format!("After installing: macOS {}{left}", human_size(l.macos_after())));
                         }
                         if selected && d.bus == Bus::Usb {
                             w::text(ui, Type::Small, INK2, "This is a USB drive. Keep it plugged in until the installation is done. Afterwards, start the PC from it through the boot menu (F12 on most PCs).");
@@ -833,15 +1063,34 @@ impl App {
                 if let Some(note) = copy_note(&disks, d).filter(|_| selected) {
                     w::notice(ui, Tone::Note, "There are two of this drive.", &note, |_| {});
                 }
-                if selected && !regions.is_empty() {
+                if selected && (!regions.is_empty() || can_start_over(d)) {
                     ui.horizontal(|ui| {
                         ui.add_space(S12);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = S4;
                             w::text(ui, Type::Small, INK2, "How to install on this drive:");
+                            if can_start_over(d) {
+                                let mut on = starting;
+                                if w::tick(ui, &mut on, START_OVER_FIRST).clicked() {
+                                    new_beside = None;
+                                    self.erase_ticked = None;
+                                }
+                                let why = ui.scope(|ui| w::text(ui, Type::Small, INK2, START_OVER_WHY)).response.rect;
+                                // once, so that on a small screen the choice and its reason are not under the fold
+                                if starting && self.warned_for.as_ref() != Some(&d.key()) {
+                                    self.warned_for = Some(d.key());
+                                    ui.scroll_to_rect(why.expand2(vec2(0.0, 48.0)), None);
+                                }
+                            }
                             for (i, reg) in regions.iter().enumerate() {
                                 let mut on = new_beside == Some(i);
-                                let label = if reg.partition.is_some() {
+                                let label = if !reg.replaces.is_empty() {
+                                    let same = |r: &Region| r.replaces.get(1).map(|o| human_size(o.size)) == reg.replaces.get(1).map(|o| human_size(o.size));
+                                    let which = regions.iter().filter(|r| same(r)).count() > 1;
+                                    let nth = regions.iter().take(i).filter(|r| same(r)).count();
+                                    let which = if which { format!(", the {} on the drive", ["first", "second", "third"].get(nth).unwrap_or(&"next")) } else { String::new() };
+                                    format!("Replace the macOS of {}{which}: it and the files in it are deleted. Everything else on the drive stays.", human_size(reg.replaces[1].size))
+                                } else if reg.partition.is_some() {
                                     format!("Use the empty section of {}. Everything else on the drive stays as it is.", human_size(reg.size))
                                 } else {
                                     format!("Use {} of free space. Everything on the drive stays as it is.", human_size(reg.size))
@@ -853,7 +1102,7 @@ impl App {
                             }
                             if d.refusal.is_none() {
                                 let mut on = new_beside.is_none();
-                                if d.stopped_beside() {
+                                if d.stopped_beside() || d.can_replace() || can_start_over(d) {
                                     on &= self.erase_ticked == Some(d.key());
                                 }
                                 if w::tick(ui, &mut on, ERASE_WHOLE).clicked() {
@@ -864,39 +1113,18 @@ impl App {
                         });
                     });
                 }
-                let mut offered_above = false;
-                let trap = selected && place_now == Place::Whole && d.stopped_beside();
-                // with no free space there is no list of places above, so the second choice stands under the button
-                let tick_here = trap && regions.is_empty();
-                let mut ticked = self.erase_ticked == Some(d.key());
-                let mut tick_clicked = false;
-                let mut start_over_button = |ui: &mut Ui| {
-                    offered_above = can_start_over(d);
-                    let kind = if trap { Btn::Primary } else { Btn::Plain };
-                    if offered_above && w::button(ui, kind, "Start over…", true).clicked() {
-                        start_over = Some(d.clone());
-                    }
-                    if tick_here && w::tick(ui, &mut ticked, ERASE_WHOLE).clicked() {
-                        tick_clicked = true;
-                    }
-                };
-                if selected && place_now == Place::Whole && erasing_destroys(d) {
+                if selected && !starting && place_now == Place::Whole && erasing_destroys(d) {
                     let (title, body) = erase_warning(d);
-                    let rect = ui.scope(|ui| w::notice(ui, Tone::Warn, &title, &body, &mut start_over_button)).response.rect;
+                    let rect = ui.scope(|ui| w::notice(ui, Tone::Warn, &title, &body, |_| {})).response.rect;
                     // once, when it first stands there: on a small screen it would be under the fold, and "Install…" is
                     // not. After that the page is the person's to scroll
                     if self.warned_for.as_ref() != Some(&d.key()) {
                         self.warned_for = Some(d.key());
                         ui.scroll_to_rect(rect, None);
                     }
-                } else if selected && d.unfinished_parts().is_some() && can_start_over(d) {
-                    w::notice(ui, Tone::Note, "", "The unfinished installation stays on the drive. “Start over…” removes it first.", &mut start_over_button);
                 }
-                if tick_clicked {
-                    // ticking it again takes it back
-                    self.erase_ticked = (self.erase_ticked != Some(d.key())).then(|| d.key());
-                }
-                if !offered_above && can_start_over(d) && w::link(ui, "Start over…").clicked() {
+                // a drive that is not chosen says it has one, and leads there
+                if !selected && can_start_over(d) && w::link(ui, "Start over…").clicked() {
                     start_over = Some(d.clone());
                 }
                 // an installation that is there already: which system the PC starts can be changed without installing
@@ -933,11 +1161,12 @@ impl App {
                 let all = Some(l.macos) == room;
                 let beside = matches!(place, Place::Beside(_));
                 let erases = !beside && self.chosen_disk().is_some_and(|d| erasing_destroys(&d));
-                let where_ = if beside { "the free space" } else { "this drive" };
+                let replaces = matches!(&place, Place::Beside(r) if !r.replaces.is_empty());
+                let where_ = if replaces { "that room" } else if beside { "the free space" } else { "this drive" };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = S8;
                     let said = if all {
-                        format!("macOS gets {}, as much as fits in {where_}.", human_size(l.macos))
+                        format!("macOS gets {}, as much as fits in {where_}.", human_size(l.macos_after()))
                     } else if erases {
                         format!("macOS gets {} of {where_}.", human_size(l.macos))
                     } else {
@@ -965,17 +1194,20 @@ impl App {
         let gb = |b: u64| (b as f64 / 1e9).floor() as u64;
         let (min_gb, max_gb) = ((MACOS_MIN as f64 / 1e9).ceil() as u64, gb(room));
         let custom = !matches!(self.macos_size, None | Some(u64::MAX));
+        let most = self.layout_wanting(Some(u64::MAX));
+        let (most_shown, grows) = (most.map_or(room, |l| l.macos_after()), most.is_some_and(|l| l.grows_to().is_some()));
+        let def_shown = if def == room { most_shown } else { def };
         let typed: Option<u64> = self.size_text.trim().parse::<u64>().ok().filter(|v| (min_gb..=max_gb).contains(v));
         let mut close = escape;
         w::modal(ctx, "size", "macOS size", 520.0, |ui| {
             let rest = if self.chosen_place() == Place::Whole && erasing_destroys(&d) { "The drive is erased first, and what macOS doesn’t get is left empty." } else { "What is left stays free for another system or for later." };
             w::para(ui, Type::Body, INK2, format!("Choose how much of your {} macOS gets. {rest}", drive_name(&self.snap.disks, &d)));
             let mut on = self.macos_size.is_none();
-            if w::tick(ui, &mut on, &format!("Recommended: {}", human_size(def))).clicked() {
+            if w::tick(ui, &mut on, &format!("Recommended: {}", human_size(def_shown))).clicked() {
                 self.macos_size = None;
             }
             let mut on = self.macos_size == Some(u64::MAX);
-            if w::tick(ui, &mut on, &format!("As much as fits: {}", human_size(room))).clicked() {
+            if w::tick(ui, &mut on, &format!("As much as fits: {}", human_size(most_shown))).clicked() {
                 self.macos_size = Some(u64::MAX);
             }
             let mut on = custom;
@@ -993,7 +1225,8 @@ impl App {
                     self.macos_size = Some(v * 1_000_000_000);
                 }
             }
-            w::para(ui, Type::Small, INK2, format!("macOS needs at least {min_gb} GB. The last {} of the drive is working space while installing, so macOS cannot have it; it is free again afterwards.", human_size(SCRATCH_SIZE)));
+            let after = if grows { "With as much as fits, macOS takes it over when it first starts; with a smaller size it stays empty." } else { "It stays empty afterwards." };
+            w::para(ui, Type::Small, INK2, format!("macOS needs at least {min_gb} GB. The installer works in {} behind macOS. {after}", human_size(SCRATCH_SIZE)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let r = w::button(ui, Btn::Primary, "Done", !custom || typed.is_some());
                 if self.take_focus("Done") {
@@ -1045,7 +1278,8 @@ impl App {
     // ---- region ----------------------------------------------------------------------------------------------
     /// What the page shows and what is sent: what was chosen by hand, and the guess for the rest.
     pub fn region(&self) -> RegionChoice {
-        let guess = region::guess(&self.layout_id, self.snap.other_zone.as_deref());
+        let clues = region::Clues { other: self.snap.other_zone.as_deref(), clock: self.snap.clock };
+        let guess = region::guess(&self.layout_id, clues, jiff::Timestamp::now());
         let zone = self.zone_chosen.map_or(guess.zone, str::to_string);
         // a zone chosen by hand takes the region with it, until a region is chosen too
         let of_zone = self.zone_chosen.and_then(region::country_of);
@@ -1054,13 +1288,37 @@ impl App {
         RegionChoice { zone, country, language }
     }
 
+    /// The time it is there now; for a city picked by name, also whose time zone it keeps.
+    fn zone_note(&self, r: &RegionChoice) -> Option<String> {
+        let time = region::time_in(&r.zone, &r.country, jiff::Timestamp::now()).filter(|_| self.snap.clock_synced);
+        let own = region::city_of(&r.zone);
+        match (self.city_chosen, time) {
+            (Some(city), Some(t)) => Some(format!("It's {t} in {city}, the same time as in {own}.")),
+            (Some(city), None) => Some(format!("{city} keeps the same time as {own}.")),
+            (None, Some(t)) => Some(format!("It's {t} in {own}.")),
+            (None, None) => None,
+        }
+    }
+
     fn region_page(&mut self, ui: &mut Ui) {
         self.download_line(ui);
         w::para(ui, Type::Title, INK, "Set the clock, units and language of the installed Mac.");
-        w::para(ui, Type::Body, INK2, "We filled these in for you. Change what is wrong, then choose Next. You can also change them later in System Settings.");
         let r = self.region();
+        let open = r.zone.is_empty();
+        w::para(ui, Type::Body, INK2, if open {
+            "Choose your time zone, so that the clock and the weather are right. Check the rest, then choose Next."
+        } else {
+            "Check these, especially the time zone, then choose Next. You can also change them later in System Settings."
+        });
         let rows = [
-            (Pick::Zone, "Time zone", region::zone_name(&r.zone), "Change the time zone", None),
+            (
+                Pick::Zone,
+                "Time zone",
+                if open { "Not chosen yet".to_string() } else { region::zone_name(&r.zone) },
+                if open { "Choose the time zone" } else { "Change the time zone" },
+                // seen at once when the zone is the wrong one
+                self.zone_note(&r),
+            ),
             (Pick::Country, "Region", region::country_name(&r.country).to_string(), "Change the region", Some(region::units_line(&r.country))),
             (Pick::Language, "Language", region::language_name(&r.language).to_string(), "Change the language", (r.language != "en").then(|| "This installer stays in English.".to_string())),
         ];
@@ -1073,7 +1331,12 @@ impl App {
                 let said = w::text_nowrap(ui, Type::SysBodyBold, INK, &value);
                 w::status(ui, &format!("{label}: {value}"), said.rect);
                 ui.add_space(S8);
-                if w::link(ui, change).clicked() {
+                let link = w::link(ui, change);
+                // Next is off until this is chosen: a keyboard alone starts here
+                if self.take_focus(change) {
+                    link.request_focus();
+                }
+                if link.clicked() {
                     self.pick_filter.clear();
                     self.pick_at = None;
                     self.dialog = Dialog::Pick(what);
@@ -1106,10 +1369,21 @@ impl App {
             if self.pick_filter != before {
                 self.pick_at = None;
             }
-            let found: Vec<_> = all.iter().filter(|e| region::matches(e, &self.pick_filter)).collect();
+            let mut found: Vec<_> = all.iter().filter(|e| region::matches(e, &self.pick_filter)).collect();
+            // places where it is as late as this PC's clock says come first
+            if let (Pick::Zone, Some(clock)) = (what, self.snap.clock) {
+                let now_t = jiff::Timestamp::now();
+                let country = region::of_keyboard(&self.layout_id).1;
+                if region::by_clock(&mut found, clock, country, now_t) > 0 && self.pick_filter.is_empty() {
+                    let time = region::time_in(found[0].id, country, now_t).unwrap_or_default();
+                    w::para(ui, Type::Small, INK2, &format!("This PC's clock says {time}. Places with that time are listed first."));
+                }
+            }
             // the arrows walk the list from what is chosen, Return takes the row they are on (else the first that
             // fits what was typed)
-            let start = if self.pick_filter.is_empty() { found.iter().position(|e| e.id == current).unwrap_or(0) } else { 0 };
+            let picked = if matches!(what, Pick::Zone) { self.city_chosen } else { None };
+            let is_current = |e: &region::Entry| e.id == current && e.city == picked;
+            let start = if self.pick_filter.is_empty() { found.iter().position(|e| is_current(e)).unwrap_or(0) } else { 0 };
             let (down, up, enter) = ui.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter)));
             let moved = down || up;
             if moved && !found.is_empty() {
@@ -1117,7 +1391,7 @@ impl App {
                 self.pick_at = Some((from + down as isize - up as isize).clamp(0, found.len() as isize - 1) as usize);
             }
             let asked = self.pick_at.is_some() || !self.pick_filter.trim().is_empty();
-            let mut chosen = found.get(self.pick_at.unwrap_or(0)).filter(|_| enter && r.lost_focus() && asked).map(|e| e.id);
+            let mut chosen = found.get(self.pick_at.unwrap_or(0)).filter(|_| enter && r.lost_focus() && asked).map(|e| (e.id, e.city));
             let (list, _) = ui.allocate_exact_size(vec2(ui.available_width(), 272.0), Sense::hover());
             let list = w::snap_rect(ui, list);
             ui.painter().rect_stroke(list, 0, Stroke::new(w::px(ui, 1.0), INK), StrokeKind::Inside);
@@ -1135,12 +1409,12 @@ impl App {
             scroll.show_rows(&mut lui, 34.0, found.len(), |ui, shown| {
                 for i in shown {
                     let e = found[i];
-                    let row = w::row(ui, &e.name, e.id == current);
+                    let row = w::row(ui, &e.name, is_current(e));
                     if self.pick_at == Some(i) {
                         ui.painter().rect_stroke(row.rect, 0, Stroke::new(w::px(ui, 2.0), INK), StrokeKind::Inside);
                     }
                     if row.clicked() {
-                        chosen = Some(e.id);
+                        chosen = Some((e.id, e.city));
                     }
                 }
             });
@@ -1148,9 +1422,9 @@ impl App {
                 lui.add_space(S24);
                 lui.vertical_centered(|ui| w::text(ui, Type::Small, INK2, none));
             }
-            if let Some(c) = chosen {
+            if let Some((c, city)) = chosen {
                 match what {
-                    Pick::Zone => self.zone_chosen = Some(c),
+                    Pick::Zone => (self.zone_chosen, self.city_chosen) = (Some(c), city),
                     Pick::Country => self.country_chosen = Some(c),
                     Pick::Language => self.language_chosen = Some(c),
                 }
@@ -1209,7 +1483,7 @@ impl App {
         }
         if !self.account_sent {
             self.account_sent = true;
-            self.backend.send(Cmd::InstallAccount(Account { full_name: self.full_name.trim().to_string(), user: self.user.clone(), password: self.password.clone(), keyboard: self.layout_id.clone(), region: self.region() }));
+            self.backend.send(Cmd::InstallAccount(Account { full_name: self.full_name.trim().to_string(), user: self.user.clone(), password: self.password.clone(), keyboard: self.layout_id.clone(), region: self.region(), identity: self.identity }));
         }
         self.go(Screen::Install);
     }
@@ -1255,12 +1529,27 @@ impl App {
             self.kb_filter.clear();
             self.dialog = Dialog::Keyboard;
         }
+        w::rule(ui);
+        // off by default; turning it on goes through the warning (Dialog::Identity), turning it off does not
+        let mut want = self.identity;
+        if w::tick(ui, &mut want, IDENTITY_TICK).clicked() {
+            if want {
+                let now = ui.input(|i| i.time);
+                self.open(Dialog::Identity, now);
+            } else {
+                self.identity = false;
+                self.backend.log("info", "the generated serial number was turned off again on the screen");
+            }
+        }
     }
 
     // ---- install (6.5) ---------------------------------------------------------------------------------------
     fn install(&mut self, ui: &mut Ui) {
         let i = self.snap.install.clone();
         let failed = i.phase == Phase::Failed;
+        if self.snap.versions.ready_files {
+            w::notice(ui, Tone::Warn, "TEST: uses ready files", "Some parts were made by an earlier installation. Not for real use.", |_| {});
+        }
         match i.phase {
             Phase::Failed => {
                 let mut f = failure_words(i.failure.as_ref());
@@ -1396,10 +1685,28 @@ impl App {
         let i = self.snap.install.clone();
         let user = if i.user.is_empty() { self.user.clone() } else { i.user.clone() };
         w::text(ui, Type::State, INK, format!("{MACOS} is installed."));
+        // right under the heading, so that it is on the screen at 640 by 480 too: a PC that puts the installer's drive
+        // ahead of its own starts the installer again with it in.
+        // Not before the log is on the drive (or cannot be): that is the last thing the installer wants from it
+        let drive = self.snap.start_drive;
+        match drive {
+            StartDrive::In if i.log_copy.is_none() => told(ui, Tone::Note, "", "Saving the log to the installer’s USB drive. Leave it in for a moment."),
+            StartDrive::In => told(ui, Tone::Warn, "Take out the installer’s USB drive now.", "Then choose Restart. With the drive still in, this PC may start the installer again."),
+            StartDrive::Out => told(ui, Tone::Note, "The installer’s USB drive is out.", "Choose Restart."),
+            StartDrive::Unknown => told(ui, Tone::Warn, "If you started from a USB drive, take it out now.", "With it still in, this PC may start the installer again."),
+            StartDrive::Network => {}
+        }
         let on = i.disk.as_ref().map(|d| format!(" It is on your {}.", drive_name(&self.snap.disks, d))).unwrap_or_default();
         w::para(ui, Type::Title, INK2, format!("It took {}.{on} Your login on the new system is “{user}”.", spoken_duration(i.elapsed)));
         w::text(ui, Type::SysLabel, MUTED, self.snap.versions.plain_line());
         w::rule(ui);
+        let gaps = self.snap.gaps;
+        if let Some(radios) = gaps.radios() {
+            w::notice(ui, Tone::Note, &format!("{radios} isn’t set up in macOS."), &format!("This USB drive doesn’t have the firmware it needs. {ADD_LATER}"), |_| {});
+        }
+        if gaps.graphics {
+            w::notice(ui, Tone::Note, "The NVIDIA graphics card doesn’t help draw the desktop yet.", &format!("This USB drive doesn’t have the firmware it needs. {ADD_LATER}"), |_| {});
+        }
         // above the steps: whoever restarts without scrolling down has to have seen it
         if let Some(t) = i.outcome.as_ref().and_then(|_| locked_windows(&self.snap.disks)) {
             w::notice(ui, Tone::Note, "", t, |_| {});
@@ -1407,9 +1714,9 @@ impl App {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
             if i.disk.as_ref().is_some_and(|d| d.bus == Bus::Usb) {
-                w::numbered(ui, 1, "Restart, and start from your new USB drive.", "Take out the installer’s USB drive when the screen goes dark. Then press the PC’s boot-menu key as it starts (F12 on most PCs) and choose the drive you installed to.");
+                w::numbered(ui, 1, "Restart, and start from your new USB drive.", "Press the PC’s boot-menu key as it starts (F12 on most PCs) and choose the drive you installed to.");
             } else {
-                w::numbered(ui, 1, "Restart, and take out the installer’s USB drive.", "Pull it out when the screen goes dark, so the PC starts from its own drive. If you started over the network, there is nothing to remove.");
+                w::numbered(ui, 1, "Restart the PC.", if drive == StartDrive::Network { "It starts from its own drive." } else { "If the installer comes up again, switch the PC off, take out its USB drive and switch the PC on." });
             }
             // with another system still starting first, how to reach macOS comes before what its first start is like
             if let Some(t) = i.outcome.as_ref().and_then(|o| installed_other_first(o, &self.snap.vendor)) {
@@ -1440,15 +1747,16 @@ impl App {
             w::para(ui, Type::Small, INK2, "A copy of the log is on the installer’s USB drive, in the folder called logs. It has no passwords in it.");
         }
         // What will not work is said once more, plainly. Nothing here that only worries.
-        let rows: Vec<Row> = self.snap.hw.items.iter().map(describe).filter(|r| r.status == Support::Unsupported).collect();
-        let mut miss: Vec<&str> = rows.iter().map(|r| r.short).collect();
-        miss.dedup();
+        let rows: Vec<Row> = self.snap.hw.items.iter().map(describe).collect();
+        let miss = missing(&rows);
         if !miss.is_empty() {
             w::para(ui, Type::Small, INK2, format!("A reminder: {} won’t work in macOS on this PC yet.", join_and(&miss)));
         }
     }
 }
 
+/// Said where firmware was not there and only another installation can bring it: the app can't add it later.
+const ADD_LATER: &str = "When this PC is online in macOS, with a cable or your phone, open the Anathema app and choose Finish Setting Up.";
 const RESIZE_BAR_WHERE: &str = "It is in the PC’s setup screen (BIOS), and may also be called Re-Size BAR or Smart Access Memory. If macOS still stops, turn off Above 4G Decoding too.";
 /// A drive card narrower than this (a 640 by 480 screen) keeps the model on one line.
 const WRAP_FROM: f32 = 320.0;
@@ -1610,6 +1918,9 @@ fn suggest_user(full: &str) -> String {
 /// The line that tells this drive from the others. As much of the serial number as the text installer and the loader
 /// show, so that people can compare them.
 pub fn which_drive(d: &Disk) -> String {
+    if let Some(place) = place(d) {
+        return format!("{}  /  {}  /  disk {place}, no serial number", d.model, bus_name(d));
+    }
     let serial: Vec<char> = d.serial.trim().chars().collect();
     format!("{}  /  {}  /  serial ending {}", d.model, bus_name(d), serial[serial.len().saturating_sub(6)..].iter().collect::<String>())
 }
@@ -1698,8 +2009,11 @@ fn page_part_label(d: &Disk, p: &Part) -> String {
     }
 }
 
+const START_OVER_FIRST: &str = "Start over: remove the unfinished installation first, then install. Everything else stays. You are asked once more.";
+const START_OVER_WHY: &str = "This is chosen because an installation on this drive never finished, and installing around it would leave its pieces behind.";
+
 /// "Start over…" can be used on this drive: it takes off our own partitions and nothing else.
-fn can_start_over(d: &Disk) -> bool {
+pub(crate) fn can_start_over(d: &Disk) -> bool {
     (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse))
 }
 
@@ -1719,8 +2033,12 @@ fn erase_warning(d: &Disk) -> (String, String) {
         (true, false) => String::new(),
     };
     let keep = if others.is_empty() { "the rest of the drive".to_string() } else { join_and(&others) };
-    let mut body = if !d.regions().is_empty() {
+    let mut body = if d.regions().iter().any(|r| r.replaces.is_empty()) {
         format!("To keep {keep}, use the free space instead.")
+    } else if d.can_replace() {
+        let others: Vec<&str> = others.iter().copied().filter(|s| !s.contains("Anathema")).collect();
+        let keep = if others.is_empty() { "the rest of the drive".to_string() } else { join_and(&others) };
+        format!("To keep {keep}, choose “Replace the macOS” instead.")
     } else if can_start_over(d) && d.stopped_beside() {
         format!("To keep {keep}, choose “Start over…” first. It removes only what Anathema added.")
     } else if !others.is_empty() {
@@ -1731,10 +2049,16 @@ fn erase_warning(d: &Disk) -> (String, String) {
     // why there is no way to keep it: the free space is there and too small. Not after a stopped installation, whose
     // room "Start over" gives back
     if let Some(free) = d.short_of_room().filter(|_| !d.stopped_beside()) {
-        // never the same figure twice: 105 GiB and the 105.5 needed both round to 113 GB
+        // never the same figure twice: a few MB less than needed round to the same GB
         let free = if human_size(free) == human_size(REGION_MIN) { free.min(REGION_MIN - 1_000_000_000) } else { free };
         let keep = if others.is_empty() { "what is on it".to_string() } else { join_and(&others) };
-        let why = format!("The free space on this drive is {}, but installing next to {keep} needs {}.", human_size(free), human_size(REGION_MIN));
+        // the figure is the largest stretch: where the free space is split, say so, or it reads as all there is
+        let (pieces, total) = d.free_pieces();
+        let why = if pieces > 1 {
+            format!("The largest free space in one piece on this drive is {} ({} free in {pieces} pieces), but installing next to {keep} needs {} in one piece.", human_size(free), human_size(total), human_size(REGION_MIN))
+        } else {
+            format!("The free space on this drive is {}, but installing next to {keep} needs {}.", human_size(free), human_size(REGION_MIN))
+        };
         body = if body.is_empty() { why } else { format!("{why} {body}") };
     }
     (format!("Installing now erases everything on this drive{included}."), body)
@@ -1752,6 +2076,12 @@ pub fn what_is_kept(d: &Disk, region: &Region) -> Vec<String> {
         v.push(format!("{} more sections of the drive.", parts.len() - 5));
     }
     v
+}
+
+/// What replacing an installation of ours destroys.
+pub fn what_is_replaced(region: &Region) -> String {
+    let size = region.replaces.get(1).map_or(0, |o| o.size);
+    format!("The macOS of {} installed by Anathema, with its apps, accounts and all files in it, and its start-up files.", human_size(size))
 }
 
 /// What erasing this drive destroys, in the user's terms.
@@ -1885,7 +2215,7 @@ pub fn describe(i: &CheckItem) -> Row {
     let plain = i.name.split(" [").next().unwrap_or(&i.name).trim();
     let bare_id = plain.len() == 9 && plain.as_bytes().get(4) == Some(&b':');
     let named = |kind: &str| if !bare_id { plain.to_string() } else if v.is_empty() { kind.to_string() } else { format!("{v} {}", kind.to_lowercase()) };
-    // the core's word for a driver of ours that no real PC has run yet (data/compat.json)
+    // the core's word for a driver of ours that no real PC has run yet (data/kexts.json)
     let new = low.contains(": new, ");
     let secure_boot_on = plain.to_lowercase().ends_with(" on");
     let (label, short, name): (&'static str, &'static str, String) = match i.item.as_str() {
@@ -1898,6 +2228,7 @@ pub fn describe(i: &CheckItem) -> Row {
         "network" => ("Network", "the wired network", named("Ethernet")),
         "gpu" => ("Graphics", "graphics", named("Graphics")),
         "audio" => ("Sound", "sound", named("Sound")),
+        "card_reader" => ("Card reader", "the card reader", if v.is_empty() { "SD card reader".to_string() } else { format!("{v} SD card reader") }),
         "usb" => ("USB", "USB", if v.is_empty() { "USB ports".to_string() } else { format!("{v} USB ports") }),
         _ => ("Other", "a device", plain.to_string()),
     };
@@ -1915,9 +2246,15 @@ pub fn describe(i: &CheckItem) -> Row {
         ("secure-boot", Unsupported | Partial, _) => "If this PC has Windows with BitLocker, save its recovery key first: Windows can ask for it afterwards. Then turn Secure Boot off in the PC’s setup screen (BIOS), before starting macOS.",
         ("secure-boot", Unknown, _) => "We couldn’t tell whether Secure Boot is on. If macOS doesn’t start: if Windows uses BitLocker, save its recovery key first, then turn Secure Boot off in the PC’s setup screen (BIOS).",
         ("storage", Supported, _) => "Your drives can be used.",
+        ("storage", Partial, _) if i.detail.starts_with("VMware") => "New: the disk controller of this virtual machine. Please tell us whether macOS starts from it.",
+        ("storage", Partial, _) if new => "New: your drives sit behind Intel VMD, and our driver for it has only run in a simulated PC. If macOS doesn’t find them, turn VMD off in the PC’s setup screen (BIOS). An installed Windows may not start afterwards, so back up first.",
         ("storage", Partial, _) => "Your drives should work. This kind hasn’t been tried on many PCs yet.",
         ("storage", Unknown, _) => "We don’t know yet whether macOS can use these drives.",
-        ("storage", Unsupported, _) => "macOS can’t use the drives the way this PC is set up. In the PC’s setup screen (BIOS), switch the storage setting from RAID to AHCI, then start the installer again.",
+        ("storage", Unsupported, _) if i.detail.starts_with("IDE mode") => "macOS can’t use drives in IDE mode. In the PC’s setup screen (BIOS), switch the storage setting from IDE to AHCI, then start the installer again.",
+        ("storage", Unsupported, _) if i.detail.starts_with("SAS") => "macOS can’t use drives on this card.",
+        ("storage", Unsupported, _) if i.detail.starts_with("RAID card") => "macOS can’t use drives on this RAID card.",
+        ("storage", Unsupported, _) if i.detail.starts_with("NVMe drive hidden") => "This PC hides an NVMe drive behind its RAID setting, so macOS can’t see it. In the PC’s setup screen (BIOS), switch the storage setting from RAID to AHCI, then start the installer again. Back up first: an installed Windows may not start afterwards, and drives joined into one (RAID) stop working as one.",
+        ("storage", Unsupported, _) => "macOS can’t see drives while this PC is set to RAID. In the PC’s setup screen (BIOS), switch the storage setting to AHCI (also turn off VMD or NVMe RAID if listed), then start the installer again. Back up first: an installed Windows may not start afterwards, and drives joined into one (RAID) stop working as one.",
         ("network", Supported, true) => "Wi-Fi works in macOS.",
         ("network", Partial, true) if new => "New: nobody has used this Wi-Fi on a real PC yet. Keep an Ethernet cable at hand, and please tell us whether it works.",
         ("network", Partial, true) => "Wi-Fi should work in macOS. It hasn’t been tried on every PC yet.",
@@ -1926,20 +2263,28 @@ pub fn describe(i: &CheckItem) -> Row {
         ("network", Supported, false) => "Works in macOS.",
         ("network", Partial, false) if new => "New: nobody has tried this one on a real PC yet. Please tell us whether it works.",
         ("network", Partial, false) => "Should work in macOS. It hasn’t been tried on every PC yet.",
-        ("network", Unsupported, false) => "Won’t work in macOS yet. A USB Ethernet adapter may help.",
+        ("network", Unsupported, false) => "Won’t work in macOS yet. A USB Ethernet adapter with an ASIX AX88772 chip may help.",
         ("network", Unknown, false) => "We don’t know yet whether this works in macOS.",
         ("gpu", Supported, _) => "Works in macOS.",
         ("gpu", Partial, _) => "Shows the desktop. Animations and games will be slow.",
         ("gpu", Unknown, _) => "We don’t know yet how well this works. Expect a slow but usable desktop.",
         ("gpu", Unsupported, _) => "macOS can’t show a picture with this yet.",
         ("audio", Supported, _) => "Sound works in macOS.",
-        ("audio", Partial, _) => "Sound should work in macOS, with limits.",
+        ("audio", Partial, _) => "Sound from speakers and headphones should work in macOS. Microphones don’t yet.",
+        ("audio", Unsupported, _) if i.detail.contains("HDMI") => "No sound over HDMI or DisplayPort in macOS yet. Use the PC’s own sound sockets.",
+        ("audio", Unsupported, _) if i.detail.starts_with("AMD audio coprocessor") => "The built-in microphone won’t work in macOS yet, and on some laptops the speakers won’t either.",
         ("audio", Unsupported, _) => "No sound in macOS on this PC for now.",
         ("audio", Unknown, _) => "We don’t know yet whether sound works in macOS on this PC.",
+        ("card_reader", Partial, _) if new => "New: nobody has tried this one on a real PC yet. Please tell us whether it works.",
+        ("card_reader", Supported | Partial, _) => "SD cards should work in macOS.",
+        ("card_reader", _, _) => "SD cards won’t work in this reader yet.",
         ("usb", Supported, _) => "USB works in macOS.",
-        ("usb", Partial, _) => "USB works in macOS. On a PC with very many ports, a few may stay off.",
+        ("usb", Partial, _) if new => "USB 2.0 ports: a new driver, nobody has tried it on a real PC yet. Please tell us whether it works.",
+        // only an older controller beside a USB 3 one is partial: the one kind of PC where a socket may stay dead
+        ("usb", Partial, _) => "USB works in macOS. If one socket stays dead, use another one.",
         ("usb", Unknown, _) => "These are older USB ports that haven’t been tried. Use a USB 3 port (often blue) if something isn’t found.",
-        ("usb", Unsupported, _) => "These USB ports won’t work in macOS yet.",
+        ("usb", Unsupported, _) if i.detail.starts_with("USB 1.1") => "A keyboard or mouse plugged straight into this PC won’t work in macOS yet. Connect them through a USB 2.0 hub.",
+        ("usb", Unsupported, _) => "These USB ports won’t work in macOS yet, and neither will a keyboard or mouse on them.",
         _ => "",
     };
     // "Off" is the good answer for Secure Boot, so its badge says so instead of "Works"
@@ -1947,11 +2292,21 @@ pub fn describe(i: &CheckItem) -> Row {
         ("cpu", Supported) => Some("Expected"),
         ("secure-boot", Supported) => Some("Good"),
         ("secure-boot", Partial | Unsupported) => Some("Turn off"),
-        ("network", Partial) if new => Some("New"),
+        ("storage" | "network" | "card_reader" | "usb", Partial) if new => Some("New"),
+        ("usb", Partial) => Some("Works"),
         _ => None,
     };
     let technical = if matches!(i.item.as_str(), "ram" | "firmware" | "secure-boot") { String::new() } else { format!("{}\n{}: {}", i.name, i.item, if i.detail.is_empty() { "-" } else { &i.detail }) };
     Row { status: i.status, label, short, name, detail: detail.to_string(), technical, chip }
+}
+
+/// What this PC is left without: a part nothing of which works. A graphics card's silent HDMI sound beside working
+/// sound sockets, or a second network card without a driver, has its own row and stays out of the summary.
+fn missing(rows: &[Row]) -> Vec<&'static str> {
+    let works = |short| rows.iter().any(|r| r.short == short && matches!(r.status, Support::Supported | Support::Partial));
+    let mut v: Vec<&'static str> = rows.iter().filter(|r| r.status == Support::Unsupported && !works(r.short)).map(|r| r.short).collect();
+    v.dedup();
+    v
 }
 
 /// The mark and the right-hand text of one step in the list, and whether that text is a guess.
@@ -1984,6 +2339,14 @@ mod tests {
             d.serial = serial.into();
             assert!(which_drive(&d).ends_with(&format!("serial ending {shown}")), "{serial}");
         }
+        // a VMware disk has a place instead: no piece of it may be sold as a serial number
+        d.serial = "0000:03:00.0 disk 1.0".into();
+        assert!(which_drive(&d).ends_with("  /  disk 1.0 at PCI 03:00.0, no serial number"), "{}", which_drive(&d));
+        let mut twin = d.clone();
+        twin.id = "twin".into();
+        twin.serial = "0000:04:00.0 disk 1.0".into();
+        let all = [d.clone(), twin];
+        assert_eq!(drive_name(&all, &all[1]), format!("{} (disk 1.0 at PCI 04:00.0)", d.friendly()));
     }
 
     /// The words come from the core's own table: a card it calls new is called new here
@@ -1998,7 +2361,32 @@ mod tests {
             assert_eq!(row.chip == Some("New") && row.detail.starts_with("New: "), new, "{detail}");
             seen += new as u32;
         }
-        assert!(seen >= 4, "only {seen} rows of the table say new");
+        assert!(seen >= 5, "only {seen} rows of the table say new");
+    }
+
+    /// Every storage and sound row of the core's table gets words of its own that agree with its verdict.
+    #[test]
+    fn hidden_drives_and_amd_audio_have_their_words() {
+        let table: serde_json::Value = serde_json::from_str(include_str!("../../../../../crates/anathema-core/data/compat.json")).unwrap();
+        let row = |item: &str, status, detail: &str| describe(&CheckItem { item: item.into(), name: "1022:15e2".into(), status, detail: detail.into() });
+        for rule in table["storage"].as_array().unwrap() {
+            let detail = rule["detail"].as_str().unwrap();
+            let status = match rule["status"].as_str().unwrap() { "supported" => Support::Supported, "partial" => Support::Partial, _ => Support::Unsupported };
+            let r = row("storage", status, detail);
+            assert!(!r.detail.is_empty(), "{detail}");
+            assert_eq!(r.chip == Some("New"), detail.contains(": new, "), "{detail}");
+            if detail.starts_with("VMware") {
+                assert!(r.detail.contains("virtual machine") && !r.detail.contains("BIOS"), "{}", r.detail);
+                continue;
+            }
+            // whoever is told to leave RAID mode is told what that can do to Windows
+            if detail.starts_with("RAID mode") || detail.starts_with("NVMe drive hidden") || detail.contains(": new, ") {
+                assert!(r.detail.contains("AHCI") || r.detail.contains("VMD off"), "{}", r.detail);
+                assert!(r.detail.contains("Windows"), "{}", r.detail);
+            }
+        }
+        let acp = table["audio"][0]["detail"].as_str().unwrap();
+        assert!(row("audio", Support::Unsupported, acp).detail.contains("microphone"));
     }
 
     #[test]
@@ -2019,10 +2407,28 @@ mod tests {
 
 /// A warning that macOS will probably not start on this PC.
 pub struct WontStart {
+    /// it is certain, so the installer does not go on
+    pub refused: bool,
     /// the sentences on "Check this PC"
     pub why: String,
     /// one line for the erase question
     pub short: String,
     /// what goes into the log when the person continues: the part's name and the check's own words
     pub record: String,
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_part_nothing_of_which_works_is_in_the_summary() {
+        let row = |item: &str, status, detail: &str| describe(&CheckItem { item: item.into(), name: "10de:228b".into(), status, detail: detail.into() });
+        let hdmi = || row("audio", Support::Unsupported, "HDMI and DisplayPort sound of NVIDIA graphics: no driver");
+        assert!(hdmi().detail.starts_with("No sound over HDMI"), "{}", hdmi().detail);
+        assert_eq!(missing(&[hdmi()]), ["sound"]);
+        assert!(missing(&[hdmi(), row("audio", Support::Partial, "sound on the mainboard (AnathemaHDA)")]).is_empty());
+        let ide = row("storage", Support::Unsupported, "IDE mode: no driver");
+        assert!(ide.detail.contains("IDE to AHCI"), "{}", ide.detail);
+    }
 }

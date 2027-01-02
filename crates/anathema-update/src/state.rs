@@ -40,6 +40,18 @@ impl Paths {
     pub fn applied(&self) -> PathBuf {
         self.abs("/Library/Anathema/Updates/applied.json")
     }
+    /// Programs an update replaces: the new ones, the ones they replaced, and what was done so far. Root only.
+    pub fn programs(&self) -> PathBuf {
+        self.abs("/Library/Anathema/Updates/programs")
+    }
+    /// An update of the whole system: prepared files, the replaced ones, the journal, copies of keychains. Root only.
+    pub fn whole_system(&self) -> PathBuf {
+        self.abs("/Library/Anathema/Updates/system")
+    }
+    /// A path of the running system.
+    pub fn system(&self, p: &str) -> PathBuf {
+        self.abs(p)
+    }
     pub fn install(&self) -> PathBuf {
         self.abs("/Library/Anathema/install.json")
     }
@@ -49,6 +61,10 @@ impl Paths {
     /// The highest serial of a list of withdrawn updates accepted so far.
     pub fn revoked_serial(&self) -> PathBuf {
         self.abs("/Library/Anathema/revoked-serial")
+    }
+    /// Whose the space on the boot partition was before the helper wrote to it (`anathema_fat::Space`). Root only.
+    pub fn boot_space(&self) -> PathBuf {
+        self.abs("/Library/Anathema/boot-space")
     }
     /// The installed app's version. Info.plist in /Applications can be edited by admins, so it is not trusted.
     pub fn app_version(&self) -> PathBuf {
@@ -78,6 +94,14 @@ impl Paths {
     pub fn driver_manager(&self) -> PathBuf {
         self.abs("/Library/Anathema/anathema-driver")
     }
+    /// The notes of the graphics drivers that a card did not work (NVClean, src/kext/accelstate.h, and AnathemaHSW). Without them the next start tries again.
+    pub fn graphics_records(&self) -> [PathBuf; 2] {
+        ["nvclean", "anathema-hsw"].map(|d| self.abs(&format!("/private/var/db/{d}.accel")))
+    }
+    /// There while the start menu starts macOS first for an update's sake, though another system is first there (`menu`).
+    pub fn other_first(&self) -> PathBuf {
+        self.abs("/Library/Anathema/Updates/other-first")
+    }
     /// There once the home of the account `uid` has been looked at (`home`).
     pub fn home_repaired(&self, uid: u32) -> PathBuf {
         self.abs(&format!("/Library/Anathema/home-repaired-{uid}"))
@@ -85,6 +109,16 @@ impl Paths {
     /// There once an old installer's log on the boot partition has been looked at (`oldlog`).
     pub fn install_log_cleared(&self) -> PathBuf {
         self.abs("/Library/Anathema/install-log-cleared")
+    }
+
+    /// There once the wrong caches of `whose` (an account's number, or "system") are gone (`wrongcache`).
+    pub fn cache_cleared(&self, whose: &str) -> PathBuf {
+        self.abs(&format!("/Library/Anathema/e5rt-cleared-{whose}"))
+    }
+
+    /// what has been copied into this account's containers
+    pub fn boxes(&self, uid: u32) -> PathBuf {
+        self.abs(&format!("Library/Anathema/Updates/boxes-{uid}.json"))
     }
     pub fn users(&self) -> PathBuf {
         self.abs("/Users")

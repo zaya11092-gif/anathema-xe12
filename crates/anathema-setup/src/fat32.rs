@@ -101,9 +101,8 @@ fn alias(name: &str, taken: &dyn Fn([u8; 11]) -> bool) -> Result<[u8; 11], Strin
     // 8.3 aliases have to be unique in the folder: number the tilde tail until one is free
     for n in 1..100u8 {
         let mut out = [b' '; 11];
-        let tail: [u8; 3] = [b'~', b'0' + n / 10, b'0' + n % 10];
-        let skip = if n < 10 { 1 } else { 0 };
-        let stem = base.bytes().filter(|&c| c != b'.').take(6 - (2 - skip)).chain(tail[skip..].iter().copied());
+        let tail = format!("~{n}");
+        let stem = base.bytes().filter(|&c| c != b'.').take(8 - tail.len()).chain(tail.bytes());
         for (slot, c) in out.iter_mut().zip(stem) {
             *slot = c.to_ascii_uppercase();
         }

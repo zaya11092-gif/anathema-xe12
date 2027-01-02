@@ -82,11 +82,13 @@ dependencies = [
 name = "anathema-core"
 version = "0.1.0"
 dependencies = [
+ "anathema-firmware",
  "anathema-kc",
  "anathema-media",
  "anathema-mediapack",
  "anathema-rootapply",
  "anathema-setup",
+ "anathema-translate",
  "anathema-xboot",
  "anyhow",
  "base64 0.22.1",
@@ -96,6 +98,7 @@ dependencies = [
  "libc",
  "memmap2",
  "plist",
+ "ruzstd",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -105,18 +108,24 @@ dependencies = [
 name = "anathema-driver"
 version = "0.1.0"
 dependencies = [
+ "anathema-core",
  "anathema-fat",
+ "anathema-firmware",
  "anathema-kc",
  "anathema-media",
+ "anathema-mediapack",
+ "anathema-migrate",
  "anathema-update",
  "anathema-xboot",
  "anyhow",
  "base64 0.23.1",
- "core-foundation",
+ "core-foundation 0.10.1",
+ "ed25519-dalek",
  "fatfs",
  "libc",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
 ]
 
@@ -135,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "anathema-flash"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anathema-mediapack",
  "base64 0.22.1",
@@ -226,6 +235,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
+ "libc",
  "plist",
  "serde_json",
  "sha2 0.11.3",
@@ -262,10 +272,12 @@ name = "anathema-update"
 version = "0.1.0"
 dependencies = [
  "anathema-fat",
+ "anathema-firmware",
+ "anathema-mediapack",
  "anathema-rootapply",
  "anathema-xboot",
  "base64 0.22.1",
- "core-foundation",
+ "core-foundation 0.10.1",
  "ed25519-dalek",
  "fancy-regex",
  "fatfs",
@@ -273,6 +285,7 @@ dependencies = [
  "plist",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -591,6 +604,16 @@ dependencies = [
 
 [[package]]
 name = "core-foundation"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
+name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
@@ -848,6 +871,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
+ "pem-rfc7468 0.7.0",
  "zeroize",
 ]
 
@@ -858,7 +882,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
 dependencies = [
  "const-oid 0.10.3",
- "pem-rfc7468",
+ "pem-rfc7468 1.0.0",
  "zeroize",
 ]
 
@@ -1010,7 +1034,7 @@ dependencies = [
  "ff 0.14.0",
  "group 0.14.0",
  "hybrid-array",
- "pem-rfc7468",
+ "pem-rfc7468 1.0.0",
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sec1 0.8.1",
@@ -1513,9 +1537,11 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
+ "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry",
 ]
 
 [[package]]
@@ -2147,6 +2173,15 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "pem-rfc7468"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
+dependencies = [
+ "base64ct",
 ]
 
 [[package]]
@@ -2908,7 +2943,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
  "bitflags 2.13.2",
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-foundation-sys",
  "libc",
  "security-framework-sys",
@@ -3258,6 +3293,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "system-configuration"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.9.4",
+ "system-configuration-sys",
+]
+
+[[package]]
+name = "system-configuration-sys"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]
@@ -3985,6 +4041,17 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-registry"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720"
+dependencies = [
+ "windows-link",
+ "windows-result",
+ "windows-strings",
+]
 
 [[package]]
 name = "windows-result"

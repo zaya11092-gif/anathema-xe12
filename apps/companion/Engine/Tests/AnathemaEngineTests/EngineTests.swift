@@ -27,6 +27,16 @@ final class IssueTests: XCTestCase {
         URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "body" }?.value ?? ""
     }
 
+    func testACrashReportsNameLosesTheComputersNameAndKeepsTheNumber() {
+        let me = Scrubber(users: ["jdoe", "Jane Quimby"], computers: ["Janes-Mac-Pro"], serials: ["C02ZX9ABCDEF"], networks: ["Doe Family 5G"])
+        XCTAssertEqual(me.cleanName("Kernel_2026-12-09-224012_Janes-Mac-Pro.panic"), "Kernel_2026-12-09-224012.panic")
+        XCTAssertEqual(me.cleanName("Finder-2026-12-10-091500.Other-PC.ips"), "Finder-2026-12-10-091500.ips")
+        XCTAssertEqual(me.cleanName("Finder-2026-12-10-091500.ips"), "Finder-2026-12-10-091500.ips")
+        // two crashes in one second
+        XCTAssertEqual(me.cleanName("Weather-2026-12-10-091500.000.ips"), "Weather-2026-12-10-091500.000.ips")
+        XCTAssertEqual(me.cleanName("Weather-2026-12-10-091500.0002.ips"), "Weather-2026-12-10-091500.0002.ips")
+    }
+
     func testTheReportIsInTheAddressAsItWasShown() throws {
         let text = "sound & more + less\nline two"
         let issue = try XCTUnwrap(PCReport.issue(text))
@@ -66,6 +76,14 @@ final class ReadingTests: XCTestCase {
         let parts = PCEngine.parts(from: [part(.wired, .unsupported, "Second port"), part(.wired, .working, "Intel I217-LM"),
                                           part(.graphics, .unaccelerated, "Radeon RX 580")])
         XCTAssertEqual(parts, [ReadPart(.graphics, "Radeon RX 580", .partly, hardware: "pci:1234:5678"), ReadPart(.cable, "Intel I217-LM", .works, hardware: "pci:1234:5678")])
+    }
+
+    func testEveryWorkingChipCountsAsInUseAlsoOneWithoutARow() {
+        var second = part(.wired, .working, "Second port")
+        second.id = "10ec:8125"
+        var slow = part(.graphics, .unaccelerated, "Radeon RX 580")
+        slow.id = "1002:67df"
+        XCTAssertEqual(PCEngine.chipsInUse([part(.wired, .working, "Intel I217-LM"), second, slow]), ["pci:1234:5678", "pci:10ec:8125"])
     }
 
     func testThePCsNameLeavesOutWhatMakersNeverFilledIn() {

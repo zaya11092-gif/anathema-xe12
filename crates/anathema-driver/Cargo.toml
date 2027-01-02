@@ -15,18 +15,25 @@ name = "anathema-driver"
 path = "src/main.rs"
 
 [dependencies]
+# firmware for a system that was installed without a connection
+anathema-core = { path = "../anathema-core" }
+anathema-firmware = { path = "../anathema-firmware" }
 anathema-fat = { path = "../anathema-fat" }
 anathema-kc = { path = "../anathema-kc" }
 anathema-media = { path = "../anathema-media" }
+anathema-migrate = { path = "../anathema-migrate" }
 # the boot partition of the running system, and the files a root program writes for others
 anathema-update = { path = "../anathema-update" }
 # the records the loader reads
 anathema-xboot = { path = "../anathema-xboot" }
 anyhow = "1"
 base64 = "0.23"
+# the signature on a drivers release
+ed25519-dalek = "2"
 fatfs = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tar = { version = "0.4", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -35,4 +42,5 @@ libc = "0.2"
 core-foundation = "0.10"
 
 [dev-dependencies]
+anathema-mediapack = { path = "../anathema-mediapack" }
 tempfile = "3"

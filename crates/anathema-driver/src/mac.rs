@@ -3,15 +3,19 @@
 use crate::cli::SOCKET;
 use crate::engine::{private, Device, Engine, Peer, Proof, World};
 use crate::files::{Files, No};
-use crate::{serve, words};
+use crate::listed::{Hardware, Pci};
+use crate::reached::{self, Watch};
+use crate::{login, serve, words};
 use anathema_kc::drvcov::{catalog::Personality, inventory::{PciDev, UsbDev}, matching};
 use anathema_update::esp::{Discovering, EspOpener};
 use anathema_update::mac::{chosen_boot_uuid, MacDisks};
+use anathema_update::trial;
 use anathema_update::updater::sysctl_text;
-use core_foundation::base::TCFType;
+use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
+use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopSource};
 use core_foundation::string::{CFString, CFStringRef};
 use core_foundation::url::CFURL;
 use serde_json::Value;
@@ -22,7 +26,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -207,6 +211,51 @@ fn number(v: &str) -> Option<u32> {
     }
 }
 
+/// One property of an object as a number.
+fn prop(o: &[(&str, &str)], k: &str) -> Option<u32> {
+    o.iter().find(|(n, _)| *n == k).and_then(|(_, v)| number(v))
+}
+
+fn pci_devices(text: &str) -> Vec<PciDev> {
+    let one = |o: Vec<(&str, &str)>| {
+        let get = |k: &str| prop(&o, k);
+        Some(PciDev {
+            vendor: get("vendor-id")? as u16, device: get("device-id")? as u16, class: get("class-code")?, prog_if_known: true, revision: get("revision-id").unwrap_or(0) as u8,
+            subsystem: get("subsystem-vendor-id").zip(get("subsystem-id")).map(|(v, d)| (v as u16, d as u16)), ..Default::default()
+        })
+    };
+    objects(text).into_iter().filter_map(one).collect()
+}
+
+fn usb_devices(text: &str) -> Vec<UsbDev> {
+    let one = |o: Vec<(&str, &str)>| {
+        let get = |k: &str| prop(&o, k);
+        Some(UsbDev {
+            vendor: get("idVendor")? as u16, product: get("idProduct")? as u16, bcd_device: get("bcdDevice").map(|b| b as u16), class: get("bDeviceClass").unwrap_or(0) as u8,
+            subclass: get("bDeviceSubClass").unwrap_or(0) as u8, protocol: get("bDeviceProtocol").unwrap_or(0) as u8, ..Default::default()
+        })
+    };
+    objects(text).into_iter().filter_map(one).collect()
+}
+
+/// The ids of the parts of the board: `<"PNP0C50">`, and the same with more names behind it.
+fn acpi_names(text: &str) -> Vec<String> {
+    let named = objects(text).into_iter().flatten().filter(|(k, _)| *k == "name" || *k == "compatible");
+    named.flat_map(|(_, v)| v.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>()).collect()
+}
+
+fn hardware() -> Hardware {
+    let ask = |class| ioreg(&["-r", "-d", "1", "-c", class]).unwrap_or_default();
+    let features = [c"machdep.cpu.features", c"machdep.cpu.leaf7_features", c"machdep.cpu.extfeatures"];
+    Hardware {
+        pci: pci_devices(&ask("IOPCIDevice")).into_iter().map(|d| Pci { vendor: d.vendor, device: d.device, subsystem: d.subsystem }).collect(),
+        usb: usb_devices(&ask("IOUSBHostDevice")).into_iter().map(|d| (d.vendor, d.product)).collect(),
+        acpi: acpi_names(&ask("IOACPIPlatformDevice")),
+        cpu_vendor: sysctl_text(c"machdep.cpu.vendor"),
+        cpu_features: features.iter().flat_map(|n| sysctl_text(n).split_whitespace().map(str::to_lowercase).collect::<Vec<_>>()).collect(),
+    }
+}
+
 fn device(kext: &Path, ours: &[(String, PathBuf)]) -> Device {
     let ps = anathema_kc::add::personalities(kext);
     let yes = |name: String, same: &dyn Fn(&Personality) -> bool| Device {
@@ -214,25 +263,13 @@ fn device(kext: &Path, ours: &[(String, PathBuf)]) -> Device {
     };
     let ask = |class| ioreg(&["-r", "-d", "1", "-c", class]);
     let (Some(pci), Some(usb)) = (ask("IOPCIDevice"), ask("IOUSBHostDevice")) else { return Device { fits: "unknown", ..Default::default() } };
-    for o in objects(&pci) {
-        let get = |k: &str| o.iter().find(|(n, _)| *n == k).and_then(|(_, v)| number(v));
-        let (Some(vendor), Some(id), Some(class)) = (get("vendor-id"), get("device-id"), get("class-code")) else { continue };
-        let d = PciDev {
-            vendor: vendor as u16, device: id as u16, class, prog_if_known: true, revision: get("revision-id").unwrap_or(0) as u8,
-            subsystem: get("subsystem-vendor-id").zip(get("subsystem-id")).map(|(v, d)| (v as u16, d as u16)), ..Default::default()
-        };
+    for d in pci_devices(&pci) {
         let same = |p: &Personality| matching::match_pci(0, p, &d).is_some();
         if ps.iter().any(same) {
             return yes(format!("PCI {:04x}:{:04x}", d.vendor, d.device), &same);
         }
     }
-    for o in objects(&usb) {
-        let get = |k: &str| o.iter().find(|(n, _)| *n == k).and_then(|(_, v)| number(v));
-        let (Some(vendor), Some(product)) = (get("idVendor"), get("idProduct")) else { continue };
-        let d = UsbDev {
-            vendor: vendor as u16, product: product as u16, bcd_device: get("bcdDevice").map(|b| b as u16), class: get("bDeviceClass").unwrap_or(0) as u8,
-            subclass: get("bDeviceSubClass").unwrap_or(0) as u8, protocol: get("bDeviceProtocol").unwrap_or(0) as u8, ..Default::default()
-        };
+    for d in usb_devices(&usb) {
         let same = |p: &Personality| matching::match_usb(0, p, &d, None).is_some();
         if ps.iter().any(same) {
             return yes(format!("USB {:04x}:{:04x}", d.vendor, d.product), &same);
@@ -275,15 +312,10 @@ impl World for Pc {
         &*self.esp
     }
     fn hold_boot(&self) -> Option<Box<dyn Any>> {
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(BOOT_LOCK).ok()?;
-        for _ in 0..60 {
-            // SAFETY: an open descriptor; the lock goes with it
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Some(Box::new(f));
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        None
+        hold_boot(60)
+    }
+    fn hold_boot_briefly(&self) -> Option<Box<dyn Any>> {
+        hold_boot(2)
     }
     fn session(&self) -> String {
         sysctl_text(c"kern.bootsessionuuid")
@@ -302,6 +334,12 @@ impl World for Pc {
     }
     fn device(&self, kext: &Path, ours: &[(String, PathBuf)]) -> Device {
         device(kext, ours)
+    }
+    fn hardware(&self) -> Hardware {
+        hardware()
+    }
+    fn build(&self) -> String {
+        sysctl_text(c"kern.osversion")
     }
     fn in_use(&self) -> Option<Vec<String>> {
         let mut u = self.used.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,8 +385,137 @@ fn listener() -> Option<UnixListener> {
 /// How long a start with added drivers has to last to be a good one however it ends.
 const LONG_ENOUGH: Duration = Duration::from_secs(15 * 60);
 
+fn hold_boot(seconds: u32) -> Option<Box<dyn Any>> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(BOOT_LOCK).ok()?;
+    for _ in 0..seconds {
+        // SAFETY: an open descriptor; the lock goes with it
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(Box::new(f));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    None
+}
+
+/// Whether this start can be called good, and whether the loader was told.
+#[derive(Default)]
+struct Reached {
+    watch: Mutex<Watch>,
+    closed: AtomicBool,
+}
+
+impl Reached {
+    fn is(&self, what: impl FnOnce(&mut Watch) -> bool) -> bool {
+        what(&mut self.watch.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn close(&self, e: &Engine<Pc>, going_down: bool) {
+        match e.close_start(going_down) {
+            Ok(wrote) => {
+                self.closed.store(true, Ordering::SeqCst);
+                if wrote {
+                    println!("this start is good, the loader knows");
+                }
+            }
+            Err(b) => eprintln!("the loader was not told that this start is good: {b:?}"),
+        }
+    }
+}
+
+/// What a person sees now, as the updater finds it out, and the WindowServer that shows it.
+fn look() -> (trial::Sight, Option<u32>) {
+    let ps = Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let Some(ids) = trial::login_window(&ps) else { return (trial::Sight::Nothing, None) };
+    let server = ids.split(' ').next();
+    let windows = std::env::current_exe().ok().and_then(|me| trial::output_within(Command::new(me).args(["--windows", server?]), Duration::from_secs(20)));
+    (reached::sight(person_here(), windows.as_deref()), server.and_then(|s| s.parse().ok()))
+}
+
+/// Until the loader knows that this start was good.
+fn watch_the_start(e: &Engine<Pc>, reached: &Reached, began: Instant) {
+    // most often a second run of this process in the same start
+    if matches!(e.boot_is_closed(), Ok(true)) {
+        reached.closed.store(true, Ordering::SeqCst);
+    }
+    while !reached.closed.load(Ordering::SeqCst) {
+        let (sight, server) = look();
+        if reached.is(|w| w.look(sight, server, began.elapsed())) {
+            reached.close(e, false);
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IORegisterForSystemPower(refcon: *mut c_void, port: *mut *mut c_void, back: extern "C" fn(*mut c_void, u32, u32, *mut c_void), notifier: *mut u32) -> u32;
+    fn IONotificationPortGetRunLoopSource(port: *mut c_void) -> *mut c_void;
+    fn IOAllowPowerChange(root: u32, id: isize) -> i32;
+    fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+    fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
+    fn IORegistryEntryCreateCFProperty(entry: u32, key: CFStringRef, a: *const c_void, options: u32) -> *const c_void;
+    fn IOObjectRelease(o: u32) -> i32;
+}
+
+fn lid_closed() -> bool {
+    // SAFETY: the lookup takes the matching dictionary, the property follows the create rule
+    unsafe {
+        let root = IOServiceGetMatchingService(0, IOServiceMatching(c"IOPMrootDomain".as_ptr()));
+        if root == 0 {
+            return false;
+        }
+        let raw = IORegistryEntryCreateCFProperty(root, CFString::new("AppleClamshellState").as_concrete_TypeRef(), std::ptr::null(), 0);
+        IOObjectRelease(root);
+        !raw.is_null() && CFType::wrap_under_create_rule(raw).downcast::<CFBoolean>().is_some_and(bool::from)
+    }
+}
+
+struct Sleeper {
+    e: Arc<Engine<Pc>>,
+    reached: Arc<Reached>,
+    root: AtomicU32,
+}
+
+/// The PC sleeps before anybody has logged in, and its battery may run out there.
+extern "C" fn power(me: *mut c_void, _: u32, what: u32, id: *mut c_void) {
+    /// kIOMessageCanSystemSleep and kIOMessageSystemWillSleep: both wait for an answer
+    const CAN: u32 = 0xe000_0270;
+    const WILL: u32 = 0xe000_0280;
+    // SAFETY: made once in `watch_the_sleep` and never freed
+    let me = unsafe { &*me.cast::<Sleeper>() };
+    if what == WILL && !me.reached.closed.load(Ordering::SeqCst) {
+        let (lid, idle) = (lid_closed(), anathema_update::mac::idle());
+        if me.reached.is(|w| w.sleeps(lid, idle)) {
+            me.reached.close(&me.e, true);
+        }
+    }
+    if what == CAN || what == WILL {
+        // SAFETY: the port of the registration, and the id that came with this message
+        unsafe { IOAllowPowerChange(me.root.load(Ordering::SeqCst), id as isize) };
+    }
+}
+
+fn watch_the_sleep(e: &Arc<Engine<Pc>>, reached: &Arc<Reached>) {
+    let me = Box::leak(Box::new(Sleeper { e: e.clone(), reached: reached.clone(), root: AtomicU32::new(0) }));
+    std::thread::spawn(move || {
+        let (mut port, mut notifier) = (std::ptr::null_mut(), 0);
+        // SAFETY: `me` lives as long as the process; the source belongs to the port
+        unsafe {
+            let root = IORegisterForSystemPower((me as *const Sleeper as *mut Sleeper).cast(), &mut port, power, &mut notifier);
+            if root == 0 || port.is_null() {
+                eprintln!("macOS doesn't say when it goes to sleep");
+                return;
+            }
+            me.root.store(root, Ordering::SeqCst);
+            let source = CFRunLoopSource::wrap_under_get_rule(IONotificationPortGetRunLoopSource(port).cast());
+            CFRunLoop::get_current().add_source(&source, kCFRunLoopDefaultMode);
+        }
+        CFRunLoop::run_current();
+    });
+}
+
 /// launchd's SIGTERM is how a start with added drivers learns that the PC is shut down in order.
-fn watch_the_end(e: &Arc<Engine<Pc>>) {
+fn watch_the_end(e: &Arc<Engine<Pc>>, reached: &Arc<Reached>, began: Instant) {
     // SAFETY: a set of our own; every thread made after this has SIGTERM blocked, and only the new one takes it
     let term = unsafe {
         let mut t: libc::sigset_t = std::mem::zeroed();
@@ -357,14 +524,15 @@ fn watch_the_end(e: &Arc<Engine<Pc>>) {
         libc::pthread_sigmask(libc::SIG_BLOCK, &t, std::ptr::null_mut());
         t
     };
-    let e = e.clone();
+    let (e, reached) = (e.clone(), reached.clone());
     std::thread::spawn(move || {
         let mut sig = 0;
         // SAFETY: a set with SIGTERM alone
         while unsafe { libc::sigwait(&term, &mut sig) } != 0 {}
-        e.end(true);
-        // whatever is being written ends whole
-        drop(e.work.lock());
+        if !reached.closed.load(Ordering::SeqCst) && reached.is(|w| w.ends(began.elapsed())) {
+            reached.close(&e, true);
+        }
+        let _whole = e.stop();
         std::process::exit(0);
     });
 }
@@ -413,17 +581,34 @@ pub fn service() -> i32 {
         update_pending: "/Library/Anathema/Updates/update-pending".into(),
         world: Pc { esp, used: Mutex::new(None) },
         work: Mutex::new(()),
+        changes: Mutex::new(()),
     });
-    watch_the_end(&e);
-    let (busy, stay) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(1)));
+    let (reached, began) = (Arc::new(Reached::default()), Instant::now());
+    watch_the_end(&e, &reached, began);
+    watch_the_sleep(&e, &reached);
+    let (busy, stay) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(2)));
+    {
+        let (e, stay) = (e.clone(), stay.clone());
+        std::thread::spawn(move || {
+            watch_the_start(&e, &reached, began);
+            stay.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
     {
         // beside the requests: the update helper can hold the boot partition for a while after a start
         let (e, stay) = (e.clone(), stay.clone());
         std::thread::spawn(move || {
             for n in 1.. {
-                match e.new_start() {
+                let looked = e.new_start();
+                if let Ok(true) = looked {
+                    e.end(false);
+                }
+                // also in a start without added drivers: that is the one in which some were set aside or left out
+                if looked.is_ok() && Path::new(AGENT).exists() && !login::tell_who_is_here(AGENT, person_here, |a| quiet("/bin/launchctl", a), || std::thread::sleep(Duration::from_secs(1))) {
+                    eprintln!("the window about the added drivers could not be opened");
+                }
+                match looked {
                     Ok(true) => {
-                        e.end(false);
                         let since = Instant::now();
                         wait_until_up();
                         if let Err(b) = e.good_start() {
@@ -442,7 +627,7 @@ pub fn service() -> i32 {
                     Err(_) => std::thread::sleep(Duration::from_secs(3)),
                 }
             }
-            stay.store(0, Ordering::SeqCst);
+            stay.fetch_sub(1, Ordering::SeqCst);
         });
     }
     loop {
@@ -468,11 +653,12 @@ pub fn service() -> i32 {
         if unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) } != 0 {
             continue;
         }
-        let peer = Peer { uid, admin: of_uid(uid).is_some_and(|(n, g)| is_admin(&n, g)) };
+        let admin = of_uid(uid).is_some_and(|(n, g)| is_admin(&n, g));
         busy.fetch_add(1, Ordering::SeqCst);
         let (e, busy2) = (e.clone(), busy.clone());
         // a stranger's Info.plist can be deep
         let t = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+            let peer = Peer { uid, admin, sandboxed: sandboxed(s.as_raw_fd()) };
             serve::one(&e, &peer, s);
             busy2.fetch_sub(1, Ordering::SeqCst);
         });
@@ -480,6 +666,37 @@ pub fn service() -> i32 {
             busy.fetch_sub(1, Ordering::SeqCst);
         }
     }
+}
+
+// ----------------------------------------------------------- is it sandboxed
+
+/// audit_token_t: it names one run of one program, so a process number that is used again cannot stand in for it
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct AuditToken([u32; 8]);
+
+extern "C" {
+    fn sandbox_check_by_audit_token(token: AuditToken, operation: *const c_char, filter: c_int, ...) -> c_int;
+}
+
+fn peer_token(fd: c_int) -> Option<AuditToken> {
+    /// sys/un.h
+    const SOL_LOCAL: c_int = 0;
+    const LOCAL_PEERTOKEN: c_int = 6;
+    let mut t = AuditToken([0; 8]);
+    let mut len = std::mem::size_of::<AuditToken>() as libc::socklen_t;
+    // SAFETY: room for one token, and its size
+    let r = unsafe { libc::getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, (&mut t as *mut AuditToken).cast(), &mut len) };
+    (r == 0 && len as usize == std::mem::size_of::<AuditToken>()).then_some(t)
+}
+
+/// Whether the program at the other end is in a sandbox. Yes whenever that can't be told.
+fn sandboxed(fd: c_int) -> bool {
+    let Some(t) = peer_token(fd) else { return true };
+    // SAFETY: no operation, no filter: the question is only whether there is a sandbox
+    let r = unsafe { sandbox_check_by_audit_token(t, std::ptr::null(), 0) };
+    // a program that is gone or has become another one by now reads as free: it must still be the same
+    r != 0 || peer_token(fd) != Some(t)
 }
 
 // -------------------------------------------------------- the window after login
@@ -492,6 +709,41 @@ extern "C" {
 /// The system's own picture of a driver.
 const ICON: &str = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/KEXT.icns";
 
+fn alert(head: &str, text: &str, wrong: bool) {
+    let (h, t, ok) = (CFString::new(head), CFString::new(text), CFString::new("OK"));
+    let mut answer = 0;
+    let none = std::ptr::null();
+    // level 0 is "stop": a red stop sign, also over a trial that works. 2 is "caution" and brings its own sign, 3 is plain and takes the icon named here
+    let url = CFURL::from_path(ICON, false).filter(|_| !wrong);
+    let icon = url.as_ref().map_or(none, |u| u.as_concrete_TypeRef().cast());
+    // SAFETY: three strings and a URL that live until the window is closed
+    unsafe { CFUserNotificationDisplayAlert(0.0, if wrong { 2 } else { 3 }, icon, none, none, h.as_concrete_TypeRef(), t.as_concrete_TypeRef(), ok.as_concrete_TypeRef(), std::ptr::null(), std::ptr::null(), &mut answer) };
+}
+
+/// Runs as the person who logs in, after a transfer with Migration Assistant: once for each person.
+pub fn migrated() -> i32 {
+    let Some(v) = std::fs::read("/Library/Anathema/migration.json").ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return 0 };
+    let (Some(id), Some(home), Some((head, text, wrong))) = (v["id"].as_str(), std::env::var_os("HOME"), anathema_migrate::words::window(&v)) else { return 0 };
+    let seen = Path::new(&home).join("Library/Application Support/Anathema/transfer-seen");
+    if std::fs::read(&seen).is_ok_and(|b| b == id.as_bytes()) {
+        return 0;
+    }
+    alert(&head, &text, wrong);
+    let _ = seen.parent().map(std::fs::create_dir_all);
+    i32::from(std::fs::write(&seen, id).is_err())
+}
+
+/// Who is logged in at the screen. 0 at the login window.
+fn person_here() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/dev/console").map_or(0, |m| m.uid())
+}
+
+fn quiet(program: &str, args: &[&str]) -> bool {
+    use std::process::Stdio;
+    Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
 /// Runs as the person who logs in. The app shows it if its page can (docs/driver-manager.md).
 pub fn notice() -> i32 {
     let info = std::fs::read("/Applications/Anathema.app/Contents/Info.plist").ok();
@@ -499,24 +751,50 @@ pub fn notice() -> i32 {
     if matches!(page, Some(anathema_media::plist::Value::Int(1))) {
         return i32::from(!Command::new("/usr/bin/open").args(["-b", "net.summyt.anathema"]).status().is_ok_and(|s| s.success()));
     }
-    // a login can be faster than the service
+    // a login can be faster than the service, by minutes on a slow disk, and this runs once
     let session = sysctl_text(c"kern.bootsessionuuid");
-    for _ in 0..60 {
+    for _ in 0..900 {
         let state: Option<Value> = std::fs::read(Path::new(DIR).join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
         if let Some(s) = state.filter(|s| s["session"] == session.as_str()) {
             let Some((head, text, wrong)) = words::window(&s) else { return 0 };
-            let (h, t, ok) = (CFString::new(&head), CFString::new(&text), CFString::new("OK"));
-            let mut answer = 0;
-            let none = std::ptr::null();
-            // level 0 is "stop": a red stop sign, also over a trial that works. 2 is "caution" and brings its own sign, 3 is plain and takes the icon named here
-            let url = CFURL::from_path(ICON, false).filter(|_| !wrong);
-            let icon = url.as_ref().map_or(none, |u| u.as_concrete_TypeRef().cast());
-            // SAFETY: three strings and a URL that live until the window is closed
-            unsafe { CFUserNotificationDisplayAlert(0.0, if wrong { 2 } else { 3 }, icon, none, none, h.as_concrete_TypeRef(), t.as_concrete_TypeRef(), ok.as_concrete_TypeRef(), std::ptr::null(), std::ptr::null(), &mut answer) };
+            alert(&head, &text, wrong);
             return 0;
         }
         std::thread::sleep(Duration::from_secs(1));
     }
     let _ = SOCKET;
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_in_a_sandbox_is_told_apart() {
+        let at = std::env::temp_dir().join(format!("anathema-sb-{}", std::process::id()));
+        let _ = std::fs::remove_file(&at);
+        let l = UnixListener::bind(&at).unwrap();
+        let seen = |mut c: Command| {
+            let mut child = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let (s, _) = l.accept().unwrap();
+            let r = sandboxed(s.as_raw_fd());
+            let _ = child.kill();
+            let _ = child.wait();
+            r
+        };
+        let mut free = Command::new("/usr/bin/nc");
+        free.arg("-U").arg(&at);
+        let mut kept = Command::new("/usr/bin/sandbox-exec");
+        kept.args(["-p", "(version 1)(allow default)", "/usr/bin/nc", "-U"]).arg(&at);
+        let both = (seen(free), seen(kept));
+        let _ = std::fs::remove_file(&at);
+        assert_eq!(both, (false, true));
+    }
+
+    #[test]
+    fn the_names_of_the_boards_parts() {
+        let text = "+-o A@0 <class IOACPIPlatformDevice>\n  | {\n  |   \"name\" = <\"PNP0C50\">\n  |   \"compatible\" = <\"ACPI0C50\",\"PNP0C51\">\n  | }\n";
+        assert_eq!(acpi_names(text), ["PNP0C50", "ACPI0C50", "PNP0C51"]);
+    }
 }

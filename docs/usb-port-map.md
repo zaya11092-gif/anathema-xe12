@@ -7,6 +7,7 @@ macOS's xHCI driver (AppleUSBXHCI) creates at most 15 root ports per controller 
 | --- | --- | --- | --- |
 | 8 and 9 series (Lynx Point-H, Wildcat Point-H, `8086:8c31`, `8086:8cb1`) | 21 | 1-15 | 16-21 |
 | 100 to 400 series (Sunrise Point-H and later, e.g. `8086:a12f`) | 26 | 1-16 | 17-26 |
+| H110 (read on one OptiPlex, also `8086:a12f`) | 14, numbered up to 20 | 1-10 | 17-20 |
 
 The USB 3 ports come after the USB 2 ones, so with nothing done macOS keeps only USB 2 ports. A USB 3 device in a
 blue port still trains its SuperSpeed link on the USB 3 port macOS never created, so it does not fall back to USB 2
@@ -32,7 +33,9 @@ at its node before Apple's driver starts. No Apple binary is patched.
 
 ## How the loader picks the ports
 
-On a controller with 15 ports or fewer nothing changes. Above 15 the loader reads the controller's supported-protocol
+On a controller whose ports are all numbered 15 or below nothing changes. With 15 ports or fewer but some numbered
+above 15 (H110) every port is kept, and the ones above 15 get a free `usb-port-location`; without it macOS never
+creates the USB 3 ports. With more than 15 ports the loader reads the controller's supported-protocol
 capabilities (which ports are USB 2 and which are USB 3) and the ACPI port objects under the controller (`_ADR`,
 `_UPC`, `_PLD`, in the DSDT and the SSDTs). Then it:
 
@@ -67,6 +70,31 @@ usb map 00:14.0: map: 1 usb2 HS01, 2 usb2 HS02, ..., 22 usb3 SS06
 On Intel 8 and 9 series it also logs the port routing it finds (`XUSB2PR`, `USB3_PSSEN`). On real hardware the
 loader saves the firmware's DSDT and SSDTs to `\anathema\firmware-acpi\`, where you can check its choice.
 
+## Controllers behind PCI bridges
+
+Many xHCIs end at device 00, function 0 on different buses. To find the
+right set of ACPI ports, the loader uses the current segment-zero PCI I/O
+handle. It matches the PCI root UID and each device and function in the
+UEFI path. Duplicate complete routes, missing handles and nonconstant root
+identifiers fall back to selection without ACPI hints. This lookup reads
+the tables and does not evaluate firmware methods.
+
+Port selection is independent of the [optional reset experiment](https://github.com/destinal/anathema/pull/8).
+Automatic selection applies to all controllers, including Intel. Ports with
+a device take priority over idle companions. The loader uses a nonzero
+group for one USB 2 port with one or two USB 3 ports. The second case
+covers USB-C without a switch, one USB 3 port per plug orientation.
+A group with more ports is ambiguous. The HSxx/SSxx name rule still works.
+The explicit keep list still takes precedence.
+
+For a local check, set `ANATHEMA_ACPI_DIR` to the saved firmware-acpi folder,
+`ANATHEMA_XHCI_PROTOS` to the protocol ranges, and `ANATHEMA_IN_USE` to the
+comma-separated port numbers. Set `ANATHEMA_USB_PCI_ROUTE` to the root UID
+followed by each device.function hop, all in hexadecimal. For example,
+`0/02.2/00.0/02.0/00.0` describes a route through three bridges. Run
+`cargo test -p anathema-xboot --test usbmap real_tables_from_a_folder -- --ignored --nocapture`.
+Keep the firmware tables local.
+
 ## Override: `\anathema\usbmap.txt`
 
 Where a board's ACPI tables are wrong or missing, put a text file on the stick's EFI partition at
@@ -89,6 +117,32 @@ Where a board's ACPI tables are wrong or missing, put a text file on the stick's
 - An override also applies to a controller with 15 ports or fewer.
 
 `\anathema\no-usb-map` turns the map off: macOS then keeps its first 15 ports.
+
+## Optional controller reset
+
+A map only helps after the controller starts. If one xHCI times out before a hub
+appears, the loader can halt and reset that controller after ExitBootServices.
+This is an experiment. Keep a keyboard on a different controller and a known
+working boot entry. Leave the option out for normal startup.
+
+Use the controller address and both IDs from the same boot log. For example,
+`anxusbreset=73:00.0@1b21:2426` selects segment zero, bus 73 hex, device 00,
+function 0 with vendor 1b21 and device 2426. A different PCI address or ID
+skips the reset. Multiple options also skip it. The existing `anxusbreset=1`
+requests all controllers and does not opt into temporary memory decoding.
+
+The loader rechecks the selected function and BAR. If firmware disabled both
+memory decoding and bus mastering at exit, the loader can temporarily enable
+memory decoding alone, then restore the command word. COM1 records the values
+and result after exit. The earlier EFI log only records selection. A successful
+reset still needs a separate test of hub discovery, input and network traffic.
+Remove the option to go back to the normal handoff.
+
+In all modes the loader skips an xHCI returning HCCPARAMS1 = 0xffffffff.
+In single-controller mode it checks ownership at selection and after exit.
+If the selected PCI function changes before restoration, COM1 logs
+`restore-skipped` with the saved command. The replacement receives no write.
+A skipped restore or a mismatched command readback cancels a success result.
 
 ## Finding the right ports
 

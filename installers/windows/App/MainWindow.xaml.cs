@@ -82,7 +82,7 @@ public sealed partial class MainWindow : Window
     private static string VersionString()
     {
         var v = typeof(MainWindow).Assembly.GetName().Version;
-        return v is null ? "0.1.5" : v.Major + "." + v.Minor + "." + v.Build;
+        return v is null ? "0.2.0" : v.Major + "." + v.Minor + "." + v.Build;
     }
 
     // Window frame
@@ -593,7 +593,9 @@ public sealed partial class MainWindow : Window
         {
             ConfirmVolumes.Text = "On it now: nothing we can read.";
         }
-        ConfirmPrompt.Text = "Type " + d.Confirm + " to confirm you want to erase this " + Format.Bytes(d.Size) + " drive.";
+        ConfirmPrompt.Text = "Type the line below to confirm you want to erase this " + Format.Bytes(d.Size) + " drive.";
+        ConfirmText.Text = d.Confirm;
+        TypedProblem.Text = _c.TypedProblem;
         if (TypedBox.Text != _c.Typed)
         {
             _syncing = true;

@@ -30,27 +30,23 @@
 
 # Anathema
 
-> **This is a personal fork of [Anathema 0.1.5](https://github.com/summythq/anathema) (MIT)**
+> **This is a personal fork of [Anathema](https://github.com/summythq/anathema) (MIT), on its 0.2.0 work**
 > with custom driver stacks added that the official release does not carry.
 > Everything upstream stays as it was; the additions are listed in the next section and,
 > file by file, in [`tools/custom-drivers/PATCHES.md`](tools/custom-drivers/PATCHES.md).
 
 ## What this fork adds
 
-**New driver stacks, linked into the kernel collection at install time:**
+**Drivers and changes on top of 0.2.0:**
 
-- **Intel Iris Xe graphics** (`AnathemaXe`) — 12th generation Core processors
-  (Alder Lake-P: `8086:46a6`, `46a8`, `4626`, `4628`), 11th generation
-  (Tiger Lake: `9a40`, `9a49`, `9a78`) and Raptor Lake (`a7ad`, `a7a8`).
-  The installer probes the PCI bus while installing and turns the driver on by itself
-  (`anametal=1`) when it finds one of these cards — no boot argument needed.
-- **Bluetooth firmware loader** (`AnathemaBTFirmware`) — gives Intel, Realtek,
-  MediaTek and Qualcomm Atheros USB Bluetooth controllers their firmware from the
-  installer's drive.
-- **USB trackpad** (`AnathemaUSBTrackpad`) — the built-in trackpad of the MacBookAir7,2.
+- **Intel Iris Xe graphics** (`AnathemaXe`): 12th generation Alder Lake-P (`8086:46a6`, `46a8`, `4626`, `4628`),
+  11th generation Tiger Lake (`9a40`, `9a49`, `9a78`) and Raptor Lake (`a7ad`, `a7a8`). The installation probes
+  the PCI bus and gives such a PC `anfb=7 anametal=2 anaiop=1 anxefb=1`.
+- **Processor clocks:** `AnathemaCPPC` turns on Intel's HWP on 11th generation and later (`anxhwp=0` turns it off).
+- **USB trackpad** (`AnathemaUSBTrackpad`), the built-in trackpad of the MacBookAir7,2, and the Bluetooth
+  firmware loader are carried.
 
-The keyboard (`AnathemaPS2`), I2C/AMD-GPIO trackpad and Wi-Fi (`AnxWiFi80211`,
-`AnathemaWiFi`) stacks already ship upstream and are unchanged.
+The Vulkan driver and Metal layer for AnathemaXe are not put in by the installer: build them and add them by hand.
 
 **Installer improvements:**
 
@@ -62,9 +58,8 @@ The keyboard (`AnathemaPS2`), I2C/AMD-GPIO trackpad and Wi-Fi (`AnxWiFi80211`,
   [`tools/custom-drivers/PATCHES.md`](tools/custom-drivers/PATCHES.md) for every file touched,
   and [`tools/custom-drivers/`](tools/custom-drivers/) for the tooling).
 
-**Honest status:** the Xe driver is experimental — upstream has run it on one
-Raptor Lake-U laptop; no 11th/12th-generation chip has booted it yet. The desktop
-still draws through the safe firmware framebuffer unless `anxefb=1` is added.
+**Honest status:** experimental. It builds and passes the host tests, but no 11th or 12th generation chip
+has booted this version yet. Upstream has run AnathemaXe on one Raptor Lake-U laptop.
 
 ---
 
@@ -86,9 +81,9 @@ Project founder riftaway7-code continues to lead development under the [summythq
 As of December 24, 2026:
 
 1. The installer is in beta. You can get the 0.1.x [releases](https://github.com/summythq/anathema/releases): a USB drive installs macOS 27.3 (26C62) on a PC, and macOS comes straight from Apple.
-2. Complete installs on real PCs have worked with 0.1.0 and 0.1.1, and on a Dell XPS 8700 with a candidate of 0.1.2. 0.1.3 has only been installed in virtual machines so far. Other PCs stop while macOS starts, above all with low-power Intel processors; the new start code for 11th to 14th generation Intel chips has not been tried on a real PC.
-3. Graphics are not accelerated with the installer on most PCs. NVClean, for NVIDIA cards, draws the whole desktop in test starts and is not ready for everyone. It was started by m1guelkx, developed with destinal.
-4. Built-in Wi-Fi is new and slow, for [some cards](docs/hardware.md#wi-fi-cards) only; earlier builds of the drivers have joined networks on real PCs, the 0.1.3 build has not run on one. Drivers for many built-in laptop keyboards and touchpads are included, but we have tried this version's drivers only on simulated laptops. The new start menu, which keeps your other system starting first, has not been tried on a real PC with Windows.
+2. Complete installs on real PCs have worked with 0.1.0 and 0.1.1, and on a Dell XPS 8700 with a candidate of 0.1.2. 0.2.0 has not been installed on any PC yet. Other PCs stop while macOS starts, above all with newer and low-power Intel processors.
+3. Graphics are not accelerated on most PCs. The installer has a new driver for some NVIDIA RTX 30 and RTX 50 cards, NVClean, one for the built-in Radeon of AMD's Ryzen 5000 laptop processors and one for the graphics of Intel's 4th generation desktop processors (HD 4600), both tried on one chip in a virtual machine. NVIDIA's firmware comes with the installer; if the card doesn't start, the desktop is drawn without it. NVClean was started by m1guelkx, developed with destinal.
+4. Built-in Wi-Fi is new and slow, for [some cards](docs/hardware.md#wi-fi) only; earlier builds of the drivers have joined networks on real PCs, this one has not run on one. The firmware these cards need comes with the installer. Bluetooth is new, for [some USB adapters](docs/hardware.md): a TP-Link UB500 turns on in a virtual machine, pairing has not been tried and no real PC has run it. Five kinds of wired cards have new drivers that have only met emulated ones. Drivers for many built-in laptop keyboards and touchpads are included, but we have tried this version's drivers only on simulated laptops. The new start menu, which keeps your other system starting first, has not been tried on a real PC with Windows.
 5. Programs that put a sandbox on themselves, such as browsers' page processes and Electron apps, are now held to it. The app sandbox, privacy permissions and signature checks still don't protect you as on a Mac. Use it for testing only.
 
 Read [before you install](docs/troubleshooting.md#stay-safe-while-you-use-this-beta), [which PCs work](docs/hardware.md), [what to do when something goes wrong](docs/troubleshooting.md) and [how the PC decides what starts](docs/start-menu.md). [PROGRESS.md](PROGRESS.md) is the engineering log, and the [release checklist](docs/release-checklist.md) says how a version goes out.
@@ -125,6 +120,7 @@ The build produces `target/x86_64-unknown-uefi/release/anathema-xboot.efi`. Thes
 ## Try it / help
 
 * 🔌 Test on real hardware: get the installer from the [releases](https://github.com/summythq/anathema/releases) and see the [hardware list](docs/hardware.md). Developer builds are covered by the [install guide](docs/install.md). Ask for help in the Discord `#hardware-support` channel and file structured reports in `#hardware-reports`.
+* 🖥️ Work on the graphics drivers: [docs/gpu-development.md](docs/gpu-development.md)
 * 🛠️ Pick a task from [PROGRESS.md](PROGRESS.md) and say so in `dev-talk`.
 * 📦 Keep Apple software out of the repository. Build inputs depend on the pipeline you use.
 
@@ -138,7 +134,7 @@ Issues and patches are welcome, and outside review especially. If you find a bug
 
 ## Legal
 
-Anathema contains no Apple code, firmware or images. macOS is licensed by Apple for use on Apple branded hardware. This repository is research into how the platform works. What you do with it is your responsibility.
+Anathema contains no Apple code or images, and this repository contains no firmware. The installer contains the unmodified firmware files of Wi-Fi, Bluetooth and NVIDIA graphics makers, with their license texts. macOS is licensed by Apple for use on Apple branded hardware. This repository is research into how the platform works. What you do with it is your responsibility.
 
 ## Credits and license
 

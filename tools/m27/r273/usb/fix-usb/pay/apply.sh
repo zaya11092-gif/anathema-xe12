@@ -36,18 +36,21 @@ DU=$MP/private/var/db/com.apple.xpc.launchd/disabled.501.plist
 # These crash-loop and need an Apple Account, push or iCloud (pipeline fix273dd); mobilerepaird needs Apple's repair
 # frameworks, which no x86 cache has. Off for every account, and kept on installs.
 for j in com.apple.identityservicesd com.apple.imagent com.apple.findmy.findmylocateagent \
-	com.apple.icloud.searchpartyuseragent com.apple.SoftwareUpdateNotificationManager com.apple.AirPlayUIAgent \
+	com.apple.icloud.searchpartyuseragent com.apple.SoftwareUpdateNotificationManager \
 	com.apple.sirittsd com.apple.mobilerepaird; do
 	A=$MP/System/Library/LaunchAgents/$j.plist
 	if [ -f "$A" ]; then /bin/mv "$A" "$A.off" && echo "off $j"; fi
 done
 /usr/sbin/chown 0:0 "$DU"; /bin/chmod 644 "$DU"
 # loginwindow opens Keyboard Setup Assistant for every keyboard it can't identify, which on a PC is nearly all of
-# them. Park the app so there is nothing to launch: the keyboard then stays ANSI, which is also the default.
+# them. Its own setting stops that; the app stays, because Change Keyboard Type in System Settings opens it.
 # This lands on installed disks too, since install-to-disk.sh copies the stick root.
+LW=$MP/Library/Preferences/com.apple.loginwindow
+/usr/bin/defaults write "$LW" disableKeyboardSetupAssistant -bool true
+/usr/sbin/chown 0:0 "$LW.plist"; /bin/chmod 644 "$LW.plist"
 KSA=$MP/System/Library/CoreServices/KeyboardSetupAssistant.app
-if [ -d "$KSA" ]; then
-  /bin/mv "$KSA" "$KSA.disabled-by-anathema" && echo "keyboard setup assistant parked"
+if [ -d "$KSA.disabled-by-anathema" ] && [ ! -e "$KSA" ]; then
+  /bin/mv "$KSA.disabled-by-anathema" "$KSA" && echo "keyboard setup assistant is back"
 fi
 echo "updates blocked:";/usr/bin/defaults read "$SU"; /usr/bin/plutil -p "$DP"
 /bin/ls -laR "$M" | /usr/bin/head -20
